@@ -13,6 +13,7 @@ add_library(minecraft_core
     src/protocol.cpp
     src/server.cpp
     src/status.cpp
+    src/world.cpp
 )
 
 target_include_directories(minecraft_core PUBLIC src)

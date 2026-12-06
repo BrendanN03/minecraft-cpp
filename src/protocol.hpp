@@ -39,7 +39,10 @@ private:
 
 void write_byte(Bytes& output, Byte value);
 void write_unsigned_short(Bytes& output, std::uint16_t value);
+void write_int(Bytes& output, std::int32_t value);
 void write_long(Bytes& output, std::int64_t value);
+void write_float(Bytes& output, float value);
+void write_double(Bytes& output, double value);
 void write_var_int(Bytes& output, std::int32_t value);
 void write_string(Bytes& output, const std::string& value,
                   std::size_t max_characters = 32'767);

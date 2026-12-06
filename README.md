@@ -1,10 +1,8 @@
 # Minimal Minecraft Java Server in C++
 
 This C++20 server targets Minecraft Java Edition 1.21.1 (protocol 767). It
-listens on `127.0.0.1:25565` and handles server-list status, ping/pong, and local
-offline Login and Configuration. After the client acknowledges Configuration,
-the server sends a disconnect message at the Play boundary. World entry is a
-separate milestone.
+listens on `127.0.0.1:25565` and handles server-list status, ping/pong, local
+offline Login and Configuration, and entry into a one-chunk static world.
 
 ## Build and test
 
@@ -31,9 +29,11 @@ ctest --test-dir build-sanitize --output-on-failure
 ```
 
 Then open Minecraft Java Edition 1.21.1, choose Multiplayer, add
-`127.0.0.1:25565`, and refresh the server list. Join the server to exercise
-Login and Configuration. The expected result is the message
-“Login and configuration complete. A playable world comes next.”
+`127.0.0.1:25565`, and refresh the server list. Join the server to enter the
+static world in Survival mode with full hearts and hunger. The expected spawn
+is at `(8.5, -60, 8.5)`, in the middle of a 16-by-16 grass surface. The chunk
+has one layer of bedrock at Y=-64, two layers of dirt, and one layer of grass
+blocks on top.
 
 Use `--hex-dump` to print bytes received and sent:
 
@@ -42,8 +42,9 @@ Use `--hex-dump` to print bytes received and sent:
 ```
 
 The server handles up to eight sessions concurrently. At capacity it closes
-new connections. A session closes after a five-second receive timeout. Stop the
-process with Ctrl-C.
+new connections. Idle connections outside Play close after a five-second
+receive timeout. In Play, the worker uses that timeout to check its keep-alive
+timer. Stop the process with Ctrl-C.
 
 ### Echo mode and netcat
 
@@ -115,12 +116,23 @@ waits for Login Acknowledged before sending Configuration packets. The
 listener is local only, and sessions use offline login with unencrypted,
 uncompressed frames.
 
-In Configuration the server advertises the vanilla feature flag and offers an
-empty Known Packs list. It accepts the client's settings and plugin messages,
-then waits for the empty pack selection before sending Finish Configuration.
-The client's acknowledgement switches the wire protocol to Play. The server
-sends a Play Disconnect with the milestone message. World registry and tag
-synchronization belong to world entry.
+In Configuration the server offers the built-in `minecraft:core` pack for
+1.21.1. Once the client selects it, the server sends the identifiers needed
+by the static world. The client gets the definitions from its own pack. The
+server accepts client settings and plugin messages during this exchange.
+After the client acknowledges Finish Configuration, the connection enters Play.
+
+Play Login names the world and its dimension type and selects Survival mode.
+The server sends the initial health and food values, the spawn position, the
+client loading event, and a batch containing one generated chunk. The bottom
+section uses a four-entry block palette for air, bedrock, dirt, and grass. The upper
+sections contain only air, and every section uses the plains biome. The chunk
+includes heightmaps and light data for the flat grass surface.
+
+The server checks the spawn acknowledgement and periodically sends keep-alives.
+Movement reports, mining, and placement have no server-side effect yet. This
+milestone sends a fixed chunk at login. Loading more chunks as the player moves
+and tracking movement are part of the next phase.
 
 Packet definitions were checked against the Minecraft Wiki's protocol packet and
 server-list-ping documentation for protocol 767:
@@ -139,8 +151,9 @@ When Python 3 is available at configure time, CTest also runs
 `tests/connection_tests.py` against the built server. This test checks that a
 second client can finish while the first has sent only part of a handshake. It
 also verifies the session limit, idle disconnects, reuse of worker slots, and
-the Login and Configuration exchange through the Play disconnect. It checks
-wrong protocol versions, incomplete UUIDs, and out-of-order configuration.
+the Login and Configuration exchange, the Play spawn and lit chunk, and two
+successive keep-alives. It checks wrong protocol versions, incomplete UUIDs,
+a missing core pack, and out-of-order configuration.
 It can be run directly with
 `python3 tests/connection_tests.py ./build/minecraft_server`.
 

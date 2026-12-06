@@ -6,6 +6,10 @@
 namespace minecraft {
 namespace {
 
+constexpr char kCorePackNamespace[] = "minecraft";
+constexpr char kCorePackId[] = "core";
+constexpr char kCorePackVersion[] = "1.21.1";
+
 bool valid_name_character(char character) {
     return (character >= 'a' && character <= 'z') ||
            (character >= 'A' && character <= 'Z') ||
@@ -88,8 +92,11 @@ Bytes make_feature_flags() {
 }
 
 Bytes make_known_packs_request() {
-    // There are no server data packs or world registries at this milestone.
-    const Bytes payload{0};  // VarInt pack count
+    Bytes payload;
+    write_var_int(payload, 1);
+    write_string(payload, kCorePackNamespace);
+    write_string(payload, kCorePackId);
+    write_string(payload, kCorePackVersion);
     return frame_packet(0x0E, payload);
 }
 
@@ -110,11 +117,21 @@ bool consume_configuration_metadata(const Packet& packet) {
     return false;
 }
 
-void expect_known_packs_response(const Packet& packet) {
-    BufferReader reader(packet.payload);
-    if (packet.id != 0x07 || reader.read_var_int() != 0 || !reader.empty()) {
-        throw ProtocolError("expected an empty Known Packs list");
+bool selected_core_pack(const Packet& packet) {
+    if (packet.id != 0x07) {
+        throw ProtocolError("expected Known Packs reply");
     }
+    BufferReader reader(packet.payload);
+    const auto count = reader.read_var_int();
+    if (count == 0 && reader.empty()) {
+        return false;
+    }
+    if (count != 1 || reader.read_string() != kCorePackNamespace ||
+        reader.read_string() != kCorePackId || reader.read_string() != kCorePackVersion ||
+        !reader.empty()) {
+        throw ProtocolError("client selected an unoffered data pack");
+    }
+    return true;
 }
 
 Bytes make_finish_configuration() {
@@ -125,14 +142,14 @@ void expect_configuration_acknowledged(const Packet& packet) {
     expect_empty_packet(packet, 0x03, "expected empty Finish Configuration acknowledgement");
 }
 
-Bytes make_play_boundary_disconnect() {
-    constexpr std::string_view reason = "Login and configuration complete. A playable world comes next.";
+Bytes make_missing_core_pack_disconnect() {
+    constexpr std::string_view reason = "World entry requires the Minecraft 1.21.1 built-in core pack.";
     Bytes payload;
-    // A plain Play text component can be an unnamed network NBT TAG_String.
+    // A plain Configuration text component can be an unnamed network NBT TAG_String.
     write_byte(payload, 0x08);
     write_unsigned_short(payload, static_cast<std::uint16_t>(reason.size()));
     payload.insert(payload.end(), reason.begin(), reason.end());
-    return frame_packet(0x1D, payload);
+    return frame_packet(0x02, payload);
 }
 
 }  // namespace minecraft

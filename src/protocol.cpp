@@ -155,11 +155,26 @@ void write_unsigned_short(Bytes& output, std::uint16_t value) {
     output.push_back(static_cast<Byte>(value & 0xFFU));
 }
 
+void write_int(Bytes& output, std::int32_t value) {
+    const auto bits = static_cast<std::uint32_t>(value);
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        output.push_back(static_cast<Byte>((bits >> static_cast<unsigned>(shift)) & 0xFFU));
+    }
+}
+
 void write_long(Bytes& output, std::int64_t value) {
     const auto bits = static_cast<std::uint64_t>(value);
     for (int shift = 56; shift >= 0; shift -= 8) {
         output.push_back(static_cast<Byte>((bits >> static_cast<unsigned>(shift)) & 0xFFU));
     }
+}
+
+void write_float(Bytes& output, float value) {
+    write_int(output, std::bit_cast<std::int32_t>(value));
+}
+
+void write_double(Bytes& output, double value) {
+    write_long(output, std::bit_cast<std::int64_t>(value));
 }
 
 void write_var_int(Bytes& output, std::int32_t value) {

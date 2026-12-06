@@ -4,15 +4,18 @@
 #include "packet.hpp"
 #include "protocol.hpp"
 #include "status.hpp"
+#include "world.hpp"
 
 #include <arpa/inet.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -28,6 +31,8 @@ namespace {
 
 constexpr std::size_t kMaxSessions = 8;
 constexpr timeval kIoTimeout{.tv_sec = 5, .tv_usec = 0};
+constexpr auto kKeepAliveInterval = std::chrono::seconds(5);
+constexpr auto kKeepAliveTimeout = std::chrono::seconds(15);
 std::mutex log_mutex;
 
 // Hold the lock for a whole message so worker logs do not interleave mid-line.
@@ -82,18 +87,18 @@ void set_client_timeouts(int descriptor) {
     }
 }
 
-ssize_t receive(int descriptor, std::span<Byte> buffer) {
+// An empty optional means the socket read timed out. A count of zero means EOF.
+std::optional<std::size_t> receive(int descriptor, std::span<Byte> buffer) {
     while (true) {
         const ssize_t received = ::recv(descriptor, buffer.data(), buffer.size(), 0);
         if (received >= 0) {
-            return received;
+            return static_cast<std::size_t>(received);
         }
         if (errno == EINTR) {
             continue;
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            log(std::cout, "[NETWORK] Client reached the receive timeout");
-            return 0;
+            return std::nullopt;
         }
         throw_system_error("recv");
     }
@@ -175,11 +180,11 @@ Socket accept_client(int listening_descriptor) {
 void run_echo_connection(int descriptor, const ServerOptions& options) {
     std::array<Byte, 4096> buffer{};
     while (true) {
-        const ssize_t received = receive(descriptor, buffer);
-        if (received == 0) {
+        const auto received = receive(descriptor, buffer);
+        if (!received || *received == 0) {
             return;
         }
-        const auto bytes = std::span<const Byte>(buffer).first(static_cast<std::size_t>(received));
+        const auto bytes = std::span<const Byte>(buffer).first(*received);
         log_dump("client -> echo", bytes, options.hexadecimal_dump);
         send_all(descriptor, bytes);
     }
@@ -193,11 +198,34 @@ enum class ConnectionState {
     login_waiting_for_acknowledgement,
     configuration_waiting_for_packs,
     configuration_waiting_for_acknowledgement,
+    play,
 };
+
+using SessionClock = std::chrono::steady_clock;
+
+struct PlaySession {
+    SessionClock::time_point next_keep_alive{};
+    std::int64_t keep_alive_id{};
+    bool awaiting_keep_alive{};
+    bool spawn_confirmed{};
+};
+
+void service_play_keep_alive(int descriptor, PlaySession& play, const ServerOptions& options) {
+    const auto now = SessionClock::now();
+    if (now < play.next_keep_alive) {
+        return;
+    }
+    if (play.awaiting_keep_alive) {
+        throw ProtocolError("Play keep-alive timed out");
+    }
+    send_packet(descriptor, make_play_keep_alive(++play.keep_alive_id), options);
+    play.awaiting_keep_alive = true;
+    play.next_keep_alive = now + kKeepAliveTimeout;
+}
 
 // Packet IDs are interpreted in the current state. Return false to end the connection.
 bool process_packet(int descriptor, const Packet& packet, ConnectionState& state,
-                    const ServerOptions& options) {
+                    PlaySession& play, const ServerOptions& options) {
     switch (state) {
         case ConnectionState::handshaking: {
             log(std::cout, "[PACKET] Received handshake (0x00)");
@@ -256,7 +284,13 @@ bool process_packet(int descriptor, const Packet& packet, ConnectionState& state
             if (consume_configuration_metadata(packet)) {
                 return true;
             }
-            expect_known_packs_response(packet);
+            if (!selected_core_pack(packet)) {
+                send_packet(descriptor, make_missing_core_pack_disconnect(), options);
+                return false;
+            }
+            for (const auto& frame : make_world_registries()) {
+                send_packet(descriptor, frame, options);
+            }
             send_packet(descriptor, make_finish_configuration(), options);
             state = ConnectionState::configuration_waiting_for_acknowledgement;
             return true;
@@ -266,10 +300,30 @@ bool process_packet(int descriptor, const Packet& packet, ConnectionState& state
                 return true;
             }
             expect_configuration_acknowledged(packet);
-            // The acknowledgement switches the wire protocol to Play.
-            log(std::cout, "[CONFIGURATION] Client reached Play. Closing before world entry");
-            send_packet(descriptor, make_play_boundary_disconnect(), options);
-            return false;
+            log(std::cout, "[PLAY] Sending the flat Survival world and spawn position");
+            for (const auto& frame : make_world_entry_packets()) {
+                send_packet(descriptor, frame, options);
+            }
+            play.next_keep_alive = SessionClock::now() + kKeepAliveInterval;
+            state = ConnectionState::play;
+            return true;
+        }
+        case ConnectionState::play: {
+            if (packet.id == 0x00) {
+                expect_spawn_confirmation(packet);
+                if (!play.spawn_confirmed) {
+                    play.spawn_confirmed = true;
+                    log(std::cout, "[PLAY] Client acknowledged the spawn position");
+                }
+            } else if (packet.id == 0x18) {
+                if (!play.awaiting_keep_alive || parse_keep_alive_reply(packet) != play.keep_alive_id) {
+                    throw ProtocolError("unexpected Play keep-alive reply");
+                }
+                play.awaiting_keep_alive = false;
+                play.next_keep_alive = SessionClock::now() + kKeepAliveInterval;
+            }
+            // Movement and gameplay packets do not change this static world.
+            return true;
         }
     }
     return false;
@@ -278,22 +332,33 @@ bool process_packet(int descriptor, const Packet& packet, ConnectionState& state
 void run_minecraft_connection(int descriptor, const ServerOptions& options) {
     PacketStreamDecoder decoder;
     ConnectionState state = ConnectionState::handshaking;
+    PlaySession play;
     std::array<Byte, 4096> buffer{};
 
     while (true) {
         // One recv() can supply several packets. Drain complete frames before reading again.
         while (const std::optional<Packet> packet = decoder.next_packet()) {
-            if (!process_packet(descriptor, *packet, state, options)) {
+            if (!process_packet(descriptor, *packet, state, play, options)) {
                 return;
             }
         }
+        if (state == ConnectionState::play) {
+            service_play_keep_alive(descriptor, play, options);
+        }
 
         // The decoder keeps partial frames across reads.
-        const ssize_t received = receive(descriptor, buffer);
-        if (received == 0) {
+        const auto received = receive(descriptor, buffer);
+        if (!received) {
+            if (state == ConnectionState::play) {
+                continue;  // The next loop checks the Play keep-alive timer.
+            }
+            log(std::cout, "[NETWORK] Client reached the receive timeout");
             return;
         }
-        const auto bytes = std::span<const Byte>(buffer).first(static_cast<std::size_t>(received));
+        if (*received == 0) {
+            return;
+        }
+        const auto bytes = std::span<const Byte>(buffer).first(*received);
         log_dump("client -> server", bytes, options.hexadecimal_dump);
         decoder.append(bytes);
     }
