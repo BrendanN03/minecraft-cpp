@@ -13,9 +13,11 @@
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <iostream>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -33,6 +35,8 @@ constexpr std::size_t kMaxSessions = 8;
 constexpr timeval kIoTimeout{.tv_sec = 5, .tv_usec = 0};
 constexpr auto kKeepAliveInterval = std::chrono::seconds(5);
 constexpr auto kKeepAliveTimeout = std::chrono::seconds(15);
+constexpr std::size_t kMaxChunksPerBatch = 8;
+constexpr std::size_t kChunksInView = (2 * kViewDistance + 1) * (2 * kViewDistance + 1);
 std::mutex log_mutex;
 
 // Hold the lock for a whole message so worker logs do not interleave mid-line.
@@ -208,7 +212,63 @@ struct PlaySession {
     std::int64_t keep_alive_id{};
     bool awaiting_keep_alive{};
     bool spawn_confirmed{};
+    PlayerMovement movement{spawn_player_movement()};
+    ChunkPosition chunk_center{kSpawnChunk};
+    std::set<ChunkPosition> sent_chunks;
+    bool awaiting_chunk_batch{};
 };
+
+void send_chunk_batch(int descriptor, std::span<const ChunkPosition> chunks,
+                      PlaySession& play, const ServerOptions& options) {
+    send_packet(descriptor, make_chunk_batch_start(), options);
+    for (const auto chunk : chunks) {
+        send_packet(descriptor, make_flat_chunk(chunk), options);
+        play.sent_chunks.insert(chunk);
+    }
+    send_packet(descriptor, make_chunk_batch_finished(static_cast<std::int32_t>(chunks.size())), options);
+    play.awaiting_chunk_batch = true;
+}
+
+void service_play_chunks(int descriptor, PlaySession& play, const ServerOptions& options) {
+    // Wait for the client to finish the previous batch before sending more terrain.
+    if (!play.spawn_confirmed || play.awaiting_chunk_batch) {
+        return;
+    }
+
+    const auto center = player_chunk(play.movement);
+    if (center != play.chunk_center) {
+        // Drop old chunks while they still belong to the client's old cache window.
+        for (auto entry = play.sent_chunks.begin(); entry != play.sent_chunks.end();) {
+            if (std::abs(entry->x - center.x) > kViewDistance ||
+                std::abs(entry->z - center.z) > kViewDistance) {
+                send_packet(descriptor, make_forget_chunk(*entry), options);
+                entry = play.sent_chunks.erase(entry);
+            } else {
+                ++entry;
+            }
+        }
+        send_packet(descriptor, make_chunk_center(center), options);
+        play.chunk_center = center;
+    }
+    if (play.sent_chunks.size() == kChunksInView) {
+        return;
+    }
+
+    std::array<ChunkPosition, kMaxChunksPerBatch> batch{};
+    std::size_t count = 0;
+    // Visit the center first, then each surrounding square ring, without resending overlap.
+    for (int ring = 0; ring <= kViewDistance && count < batch.size(); ++ring) {
+        for (int dx = -ring; dx <= ring && count < batch.size(); ++dx) {
+            for (int dz = -ring; dz <= ring && count < batch.size(); ++dz) {
+                const ChunkPosition chunk{center.x + dx, center.z + dz};
+                if (std::max(std::abs(dx), std::abs(dz)) == ring && !play.sent_chunks.contains(chunk)) {
+                    batch[count++] = chunk;
+                }
+            }
+        }
+    }
+    send_chunk_batch(descriptor, std::span(batch).first(count), play, options);
+}
 
 void service_play_keep_alive(int descriptor, PlaySession& play, const ServerOptions& options) {
     const auto now = SessionClock::now();
@@ -304,6 +364,8 @@ bool process_packet(int descriptor, const Packet& packet, ConnectionState& state
             for (const auto& frame : make_world_entry_packets()) {
                 send_packet(descriptor, frame, options);
             }
+            const std::array spawn_batch{kSpawnChunk};
+            send_chunk_batch(descriptor, spawn_batch, play, options);
             play.next_keep_alive = SessionClock::now() + kKeepAliveInterval;
             state = ConnectionState::play;
             return true;
@@ -315,14 +377,21 @@ bool process_packet(int descriptor, const Packet& packet, ConnectionState& state
                     play.spawn_confirmed = true;
                     log(std::cout, "[PLAY] Client acknowledged the spawn position");
                 }
+            } else if (packet.id == 0x08) {
+                if (!play.awaiting_chunk_batch) {
+                    throw ProtocolError("unexpected chunk batch acknowledgement");
+                }
+                expect_chunk_batch_received(packet);
+                play.awaiting_chunk_batch = false;
             } else if (packet.id == 0x18) {
                 if (!play.awaiting_keep_alive || parse_keep_alive_reply(packet) != play.keep_alive_id) {
                     throw ProtocolError("unexpected Play keep-alive reply");
                 }
                 play.awaiting_keep_alive = false;
                 play.next_keep_alive = SessionClock::now() + kKeepAliveInterval;
+            } else if (play.spawn_confirmed && packet.id >= 0x1A && packet.id <= 0x1D) {
+                play.movement = parse_player_movement(packet, play.movement);
             }
-            // Movement and gameplay packets do not change this static world.
             return true;
         }
     }
@@ -344,6 +413,7 @@ void run_minecraft_connection(int descriptor, const ServerOptions& options) {
         }
         if (state == ConnectionState::play) {
             service_play_keep_alive(descriptor, play, options);
+            service_play_chunks(descriptor, play, options);
         }
 
         // The decoder keeps partial frames across reads.

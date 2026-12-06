@@ -1,6 +1,7 @@
 #include "world.hpp"
 
 #include <bit>
+#include <cmath>
 #include <initializer_list>
 #include <string_view>
 
@@ -16,6 +17,7 @@ constexpr int kBlocksPerLayer = kSectionWidth * kSectionWidth;
 constexpr std::array kGroundLayers{1, 2, 2, 3};
 constexpr int kGroundHeight = static_cast<int>(kGroundLayers.size());
 constexpr int kSpawnY = kWorldMinY + kGroundHeight;
+constexpr int kSpawnBlock = 8;
 // Global block state IDs from the Minecraft 1.21.1 client registry.
 constexpr std::int32_t kAirState = 0;
 constexpr std::int32_t kBedrockState = 79;
@@ -41,7 +43,7 @@ Bytes play_login() {
     write_var_int(payload, 1);  // World count
     write_string(payload, kWorldId);
     write_var_int(payload, 20); // Advertised capacity
-    write_var_int(payload, 2);  // View distance
+    write_var_int(payload, kViewDistance);
     write_var_int(payload, 2);  // Simulation distance
     write_byte(payload, 0);     // Reduced debug information
     write_byte(payload, 1);     // Enable respawn screen
@@ -67,27 +69,24 @@ Bytes initial_health() {
     return frame_packet(0x5D, payload);
 }
 
-Bytes chunk_center() {
-    const Bytes payload{0, 0};  // VarInt coordinates for chunk (0, 0).
-    return frame_packet(0x54, payload);
-}
-
 Bytes default_spawn() {
     Bytes payload;
     // Position packs X in the high 26 bits, then Z in 26 bits, then Y in 12 bits.
     const auto packed_y = std::int64_t{kSpawnY} & 0xFFF;  // Preserve only Y's low 12 bits.
-    write_long(payload, (std::int64_t{8} << 38) | (std::int64_t{8} << 12) | packed_y);
+    write_long(payload, (std::int64_t{kSpawnBlock} << 38) |
+                        (std::int64_t{kSpawnBlock} << 12) | packed_y);
     write_float(payload, 0.0F);
     return frame_packet(0x56, payload);
 }
 
 Bytes spawn_position() {
+    const auto spawn = spawn_player_movement();
     Bytes payload;
-    write_double(payload, 8.5);
-    write_double(payload, kSpawnY);
-    write_double(payload, 8.5);
-    write_float(payload, 0.0F);  // Yaw
-    write_float(payload, 0.0F);  // Pitch
+    write_double(payload, spawn.x);
+    write_double(payload, spawn.y);
+    write_double(payload, spawn.z);
+    write_float(payload, spawn.yaw);
+    write_float(payload, spawn.pitch);
     write_byte(payload, 0);      // All coordinates are absolute.
     write_var_int(payload, kSpawnTeleportId);
     return frame_packet(0x40, payload);
@@ -148,7 +147,9 @@ void write_heightmap(Bytes& payload, std::string_view name) {
     }
 }
 
-Bytes platform_chunk() {
+}  // namespace
+
+Bytes make_flat_chunk(ChunkPosition position) {
     Bytes sections;
     for (int section = 0; section < kChunkSections; ++section) {
         if (section == 0) {
@@ -162,8 +163,8 @@ Bytes platform_chunk() {
     }
 
     Bytes payload;
-    write_int(payload, 0);  // Chunk X
-    write_int(payload, 0);  // Chunk Z
+    write_int(payload, position.x);
+    write_int(payload, position.z);
     write_byte(payload, 0x0A);  // Unnamed network NBT compound
     write_heightmap(payload, "MOTION_BLOCKING");
     write_heightmap(payload, "WORLD_SURFACE");
@@ -198,8 +199,6 @@ Bytes platform_chunk() {
     return frame_packet(0x27, payload);
 }
 
-}  // namespace
-
 std::array<Bytes, 5> make_world_registries() {
     return {
         registry("dimension_type", {"overworld"}),
@@ -218,11 +217,77 @@ std::array<Bytes, 5> make_world_registries() {
     };
 }
 
-std::array<Bytes, 9> make_world_entry_packets() {
-    const Bytes batch_size{1};
-    return {play_login(), initial_health(), chunk_center(), default_spawn(), spawn_position(),
-            start_waiting_for_chunks(), frame_packet(0x0D, {}), platform_chunk(),
-            frame_packet(0x0C, batch_size)};
+std::array<Bytes, 6> make_world_entry_packets() {
+    return {play_login(), initial_health(), make_chunk_center(kSpawnChunk), default_spawn(),
+            spawn_position(), start_waiting_for_chunks()};
+}
+
+Bytes make_chunk_center(ChunkPosition position) {
+    Bytes payload;
+    write_var_int(payload, position.x);
+    write_var_int(payload, position.z);
+    return frame_packet(0x54, payload);
+}
+
+Bytes make_forget_chunk(ChunkPosition position) {
+    Bytes payload;
+    // This packet puts Z first, unlike the chunk data and center packets.
+    write_int(payload, position.z);
+    write_int(payload, position.x);
+    return frame_packet(0x21, payload);
+}
+
+Bytes make_chunk_batch_start() {
+    return frame_packet(0x0D, {});
+}
+
+Bytes make_chunk_batch_finished(std::int32_t count) {
+    Bytes payload;
+    write_var_int(payload, count);
+    return frame_packet(0x0C, payload);
+}
+
+void expect_chunk_batch_received(const Packet& packet) {
+    BufferReader reader(packet.payload);
+    const float desired_chunks_per_tick = reader.read_float();
+    if (!std::isfinite(desired_chunks_per_tick) || desired_chunks_per_tick <= 0 || !reader.empty()) {
+        throw ProtocolError("invalid chunk batch acknowledgement");
+    }
+}
+
+PlayerMovement spawn_player_movement() {
+    return {kSpawnBlock + 0.5, kSpawnY, kSpawnBlock + 0.5};
+}
+
+PlayerMovement parse_player_movement(const Packet& packet, PlayerMovement previous) {
+    BufferReader reader(packet.payload);
+    // Each movement packet replaces only the fields it carries.
+    if (packet.id == 0x1A || packet.id == 0x1B) {
+        previous.x = reader.read_double();
+        previous.y = reader.read_double();
+        previous.z = reader.read_double();
+    }
+    if (packet.id == 0x1B || packet.id == 0x1C) {
+        previous.yaw = reader.read_float();
+        previous.pitch = reader.read_float();
+    }
+    previous.on_ground = reader.read_byte() != 0;
+
+    constexpr double horizontal_limit = 30'000'000;
+    constexpr double vertical_limit = 20'000'000;
+    if (!reader.empty() || !std::isfinite(previous.x) || !std::isfinite(previous.y) ||
+        !std::isfinite(previous.z) || !std::isfinite(previous.yaw) ||
+        !std::isfinite(previous.pitch) || std::abs(previous.x) > horizontal_limit ||
+        std::abs(previous.y) > vertical_limit || std::abs(previous.z) > horizontal_limit) {
+        throw ProtocolError("invalid player movement");
+    }
+    return previous;
+}
+
+ChunkPosition player_chunk(const PlayerMovement& movement) {
+    // Floor puts a player just west of X=0 in chunk -1 instead of chunk 0.
+    return {static_cast<std::int32_t>(std::floor(movement.x / kSectionWidth)),
+            static_cast<std::int32_t>(std::floor(movement.z / kSectionWidth))};
 }
 
 Bytes make_play_keep_alive(std::int64_t id) {

@@ -1,4 +1,4 @@
-"""Exercise status, login, static world entry, and concurrent sessions over loopback TCP."""
+"""Exercise status, login, movement-driven chunk streaming, and concurrent sessions over TCP."""
 
 import contextlib
 import io
@@ -59,7 +59,7 @@ def read_var_int(stream):
         byte = read_exact(stream, 1)[0]
         result |= (byte & 0x7F) << shift
         if byte < 0x80:
-            return result
+            return result - (1 << 32) if result & (1 << 31) else result
     raise AssertionError("invalid VarInt in server response")
 
 
@@ -262,6 +262,66 @@ def check_world_entry(client, stream):
     check_flat_chunk(stream)
     assert expect_packet(stream, 0x0C).read() == b"\x01"
 
+
+CHUNK_BATCH_RECEIVED = frame(0x08, struct.pack(">f", 8))
+
+
+def read_chunk_batch(stream):
+    assert expect_packet(stream, 0x0D).read() == b""
+    coordinates = []
+    while True:
+        packet_id, body = read_packet(stream)
+        if packet_id == 0x0C:
+            assert read_var_int(body) == len(coordinates) and body.read() == b""
+            assert 1 <= len(coordinates) <= 8
+            return coordinates
+        assert packet_id == 0x27
+        coordinates.append(struct.unpack(">ii", read_exact(body, 8)))
+
+
+def expect_chunk_center(stream, x, z):
+    body = expect_packet(stream, 0x54)
+    assert (read_var_int(body), read_var_int(body)) == (x, z) and body.read() == b""
+
+
+def read_forgotten_chunk(stream):
+    z, x = struct.unpack(">ii", expect_packet(stream, 0x21).read())
+    return x, z
+
+
+def check_chunk_streaming(client, stream):
+    # The spawn chunk is already present. Acknowledge each batch to fill the view.
+    loaded = {(0, 0)}
+    for _ in range(3):
+        client.sendall(CHUNK_BATCH_RECEIVED)
+        batch = read_chunk_batch(stream)
+        assert len(batch) == 8 and len(loaded.union(batch)) == len(loaded) + len(batch)
+        loaded.update(batch)
+    assert loaded == {(x, z) for x in range(-2, 3) for z in range(-2, 3)}
+    client.sendall(CHUNK_BATCH_RECEIVED)
+
+    # Looking, jumping in place and then crossing west of 0 should shift only the X edge.
+    client.sendall(
+        frame(0x1C, struct.pack(">ff?", 90, 10, True))
+        + frame(0x1D, b"\x00")
+        + frame(0x1A, struct.pack(">ddd?", 8.5, -59.5, 8.5, False))
+        + frame(0x1B, struct.pack(">dddff?", -0.5, -60.0, 8.5, 90, 10, True))
+    )
+    assert {read_forgotten_chunk(stream) for _ in range(5)} == {(2, z) for z in range(-2, 3)}
+    expect_chunk_center(stream, -1, 0)
+    entered = read_chunk_batch(stream)
+    assert len(entered) == 5 and set(entered) == {(-3, z) for z in range(-2, 3)}
+
+    # Now cross a Z boundary and check that only the new row is sent.
+    client.sendall(CHUNK_BATCH_RECEIVED + frame(0x1A, struct.pack(">ddd?", -0.5, -60, 16, True)))
+    assert {read_forgotten_chunk(stream) for _ in range(5)} == {(x, -2) for x in range(-3, 2)}
+    expect_chunk_center(stream, -1, 1)
+    entered = read_chunk_batch(stream)
+    assert len(entered) == 5 and set(entered) == {(x, 3) for x in range(-3, 2)}
+    client.sendall(CHUNK_BATCH_RECEIVED)
+
+
+def check_keep_alives(client, stream):
     client.settimeout(12)
     first = expect_packet(stream, 0x26).read()
     assert first == struct.pack(">q", 1)
@@ -286,6 +346,10 @@ def test_login_and_configuration(executable):
 
             client.sendall(frame(0x03))
             check_world_entry(client, stream)
+            check_chunk_streaming(client, stream)
+            check_keep_alives(client, stream)
+            client.sendall(frame(0x1A, struct.pack(">ddd?", float("nan"), -60, 16, True)))
+            assert stream.read(1) == b"", "server accepted nonfinite movement"
 
         with connect(port) as client, client.makefile("rb") as stream:
             start_configuration(client, stream, port)
@@ -317,4 +381,4 @@ if __name__ == "__main__":
     test_independent_sessions(sys.argv[1])
     test_capacity_and_timeout(sys.argv[1])
     test_login_and_configuration(sys.argv[1])
-    print("Concurrent sessions, login, configuration, world entry, and keep-alive passed")
+    print("Concurrent sessions, login, configuration, chunk streaming, movement, and keep-alive passed")
