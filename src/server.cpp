@@ -1,5 +1,6 @@
 #include "server.hpp"
 
+#include "login.hpp"
 #include "packet.hpp"
 #include "protocol.hpp"
 #include "status.hpp"
@@ -127,6 +128,11 @@ void log_dump(std::string_view direction, std::span<const Byte> bytes, bool enab
     }
 }
 
+void send_packet(int descriptor, const Bytes& frame, const ServerOptions& options) {
+    log_dump("server -> client", frame, options.hexadecimal_dump);
+    send_all(descriptor, frame);
+}
+
 Socket make_listening_socket(const ServerOptions& options) {
     Socket socket(::socket(AF_INET, SOCK_STREAM, 0));
     if (socket.get() < 0) {
@@ -183,6 +189,10 @@ enum class ConnectionState {
     handshaking,
     status_waiting_for_request,
     status_waiting_for_ping,
+    login_waiting_for_start,
+    login_waiting_for_acknowledgement,
+    configuration_waiting_for_packs,
+    configuration_waiting_for_acknowledgement,
 };
 
 // Packet IDs are interpreted in the current state. Return false to end the connection.
@@ -194,23 +204,29 @@ bool process_packet(int descriptor, const Packet& packet, ConnectionState& state
             const Handshake handshake = parse_handshake(packet);
             log(std::cout, "[HANDSHAKE] Protocol version: ", handshake.protocol_version,
                 "\n[HANDSHAKE] Address: ", handshake.server_address, ':', handshake.server_port);
-            if (handshake.next_state != 1) {
-                log(std::cout, "[HANDSHAKE] Unsupported next state ", handshake.next_state,
-                    ". Only Status (1) is implemented");
-                return false;
+            if (handshake.next_state == 1) {
+                log(std::cout, "[HANDSHAKE] Next state: Status");
+                state = ConnectionState::status_waiting_for_request;
+                return true;
             }
-            log(std::cout, "[HANDSHAKE] Next state: Status");
-            state = ConnectionState::status_waiting_for_request;
-            return true;
+            if (handshake.next_state == 2) {
+                if (handshake.protocol_version != kMinecraftProtocolVersion) {
+                    send_packet(descriptor, make_login_version_mismatch(), options);
+                    return false;
+                }
+                log(std::cout, "[HANDSHAKE] Next state: Login");
+                state = ConnectionState::login_waiting_for_start;
+                return true;
+            }
+            log(std::cout, "[HANDSHAKE] Unsupported next state ", handshake.next_state);
+            return false;
         }
         case ConnectionState::status_waiting_for_request: {
             if (packet.id != 0x00 || !packet.payload.empty()) {
                 throw ProtocolError("expected empty status request packet ID 0x00");
             }
             log(std::cout, "[PACKET] Received status request\n[STATUS] Sending server information");
-            const Bytes response = make_status_response_packet();
-            log_dump("server -> client", response, options.hexadecimal_dump);
-            send_all(descriptor, response);
+            send_packet(descriptor, make_status_response_packet(), options);
             state = ConnectionState::status_waiting_for_ping;
             return true;
         }
@@ -218,9 +234,41 @@ bool process_packet(int descriptor, const Packet& packet, ConnectionState& state
             log(std::cout, "[PACKET] Received ping request");
             const std::int64_t timestamp = parse_ping(packet);
             log(std::cout, "[PING] Sending pong response");
-            const Bytes response = make_pong_packet(timestamp);
-            log_dump("server -> client", response, options.hexadecimal_dump);
-            send_all(descriptor, response);
+            send_packet(descriptor, make_pong_packet(timestamp), options);
+            return false;
+        }
+        case ConnectionState::login_waiting_for_start: {
+            const LoginProfile profile = parse_login_start(packet);
+            log(std::cout, "[LOGIN] Completing local offline login for ", profile.name);
+            send_packet(descriptor, make_login_success(profile), options);
+            state = ConnectionState::login_waiting_for_acknowledgement;
+            return true;
+        }
+        case ConnectionState::login_waiting_for_acknowledgement: {
+            expect_login_acknowledged(packet);
+            log(std::cout, "[CONFIGURATION] Login acknowledged. Sending configuration");
+            send_packet(descriptor, make_feature_flags(), options);
+            send_packet(descriptor, make_known_packs_request(), options);
+            state = ConnectionState::configuration_waiting_for_packs;
+            return true;
+        }
+        case ConnectionState::configuration_waiting_for_packs: {
+            if (consume_configuration_metadata(packet)) {
+                return true;
+            }
+            expect_known_packs_response(packet);
+            send_packet(descriptor, make_finish_configuration(), options);
+            state = ConnectionState::configuration_waiting_for_acknowledgement;
+            return true;
+        }
+        case ConnectionState::configuration_waiting_for_acknowledgement: {
+            if (consume_configuration_metadata(packet)) {
+                return true;
+            }
+            expect_configuration_acknowledged(packet);
+            // The acknowledgement switches the wire protocol to Play.
+            log(std::cout, "[CONFIGURATION] Client reached Play. Closing before world entry");
+            send_packet(descriptor, make_play_boundary_disconnect(), options);
             return false;
         }
     }

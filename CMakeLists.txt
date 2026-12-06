@@ -8,6 +8,7 @@ set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
 
 add_library(minecraft_core
+    src/login.cpp
     src/packet.cpp
     src/protocol.cpp
     src/server.cpp

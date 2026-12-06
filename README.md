@@ -1,10 +1,10 @@
 # Minimal Minecraft Java Server in C++
 
-This is a deliberately small C++20 implementation of the Minecraft Java Edition
-**server-list status protocol** for version 1.21.1 (protocol 767). It listens on
-`127.0.0.1:25565`, parses a handshake, returns a hard-coded status response, and
-echoes the client's 64-bit ping timestamp in a pong. It does not implement login
-or a playable world.
+This C++20 server targets Minecraft Java Edition 1.21.1 (protocol 767). It
+listens on `127.0.0.1:25565` and handles server-list status, ping/pong, and local
+offline Login and Configuration. After the client acknowledges Configuration,
+the server sends a disconnect message at the Play boundary. World entry is a
+separate milestone.
 
 ## Build and test
 
@@ -31,8 +31,9 @@ ctest --test-dir build-sanitize --output-on-failure
 ```
 
 Then open Minecraft Java Edition 1.21.1, choose Multiplayer, add
-`localhost:25565`, and refresh the server list. The server deliberately closes a
-connection whose handshake asks for Login instead of Status.
+`127.0.0.1:25565`, and refresh the server list. Join the server to exercise
+Login and Configuration. The expected result is the message
+“Login and configuration complete. A playable world comes next.”
 
 Use `--hex-dump` to print bytes received and sent:
 
@@ -100,19 +101,31 @@ limits, overlong VarInts, and oversized packets before copying packet payloads.
 
 ## Protocol state
 
-Packet IDs only have meaning in the current state and direction. This server
-starts in Handshaking, accepts packet `0x00`, and only transitions when its
-`next state` is Status (`1`). In Status, serverbound `0x00` is the empty status
-request and `0x01` is ping; clientbound IDs `0x00` and `0x01` are status response
-and pong. Login (`2`) is intentionally unsupported.
+Packet IDs depend on the current state and direction. Handshake `0x00` accepts
+Status (`1`) or Login (`2`). In Status, serverbound `0x00` is the empty status
+request and `0x01` is ping. Clientbound IDs `0x00` and `0x01` are status response
+and pong respectively.
 
 The ping contains a client timestamp. Returning the identical signed 64-bit value
 lets the client compare send and receive times to display round-trip latency.
 
+For Login, the server requires protocol 767 and reads the username and UUID
+from Login Start. It echoes this unverified profile in Login Success, then
+waits for Login Acknowledged before sending Configuration packets. The
+listener is local only, and sessions use offline login with unencrypted,
+uncompressed frames.
+
+In Configuration the server advertises the vanilla feature flag and offers an
+empty Known Packs list. It accepts the client's settings and plugin messages,
+then waits for the empty pack selection before sending Finish Configuration.
+The client's acknowledgement switches the wire protocol to Play. The server
+sends a Play Disconnect with the milestone message. World registry and tag
+synchronization belong to world entry.
+
 Packet definitions were checked against the Minecraft Wiki's protocol packet and
 server-list-ping documentation for protocol 767:
 
-- <https://minecraft.wiki/w/Java_Edition_protocol/Packets>
+- <https://wikivg.angelic.industries/content/wikivg/Protocol>
 - <https://minecraft.wiki/w/Java_Edition_protocol/Server_List_Ping>
 
 ## What the automated tests prove
@@ -125,7 +138,9 @@ payload round trip.
 When Python 3 is available at configure time, CTest also runs
 `tests/connection_tests.py` against the built server. This test checks that a
 second client can finish while the first has sent only part of a handshake. It
-also verifies the session limit, idle disconnects, and reuse of worker slots.
+also verifies the session limit, idle disconnects, reuse of worker slots, and
+the Login and Configuration exchange through the Play disconnect. It checks
+wrong protocol versions, incomplete UUIDs, and out-of-order configuration.
 It can be run directly with
 `python3 tests/connection_tests.py ./build/minecraft_server`.
 
