@@ -1,6 +1,7 @@
 #include "world.hpp"
 
 #include <bit>
+#include <cmath>
 #include <initializer_list>
 #include <string_view>
 
@@ -16,6 +17,7 @@ constexpr int kBlocksPerLayer = kSectionWidth * kSectionWidth;
 constexpr std::array kGroundLayers{1, 2, 2, 3};
 constexpr int kGroundHeight = static_cast<int>(kGroundLayers.size());
 constexpr int kSpawnY = kWorldMinY + kGroundHeight;
+constexpr int kSpawnBlock = kSectionWidth / 2;
 // Global block state IDs from the Minecraft 1.21.1 client registry.
 constexpr std::int32_t kAirState = 0;
 constexpr std::int32_t kBedrockState = 79;
@@ -72,22 +74,38 @@ Bytes chunk_center() {
     return frame_packet(0x54, payload);
 }
 
+Bytes initialize_world_border() {
+    Bytes payload;
+    // The only chunk covers blocks 0 through 15 on both horizontal axes.
+    write_double(payload, kSpawnBlock);  // Center X
+    write_double(payload, kSpawnBlock);  // Center Z
+    write_double(payload, kSectionWidth);  // Starting diameter
+    write_double(payload, kSectionWidth);  // Target diameter
+    write_byte(payload, 0);  // Zero transition time as a VarLong.
+    write_var_int(payload, 29'999'984);  // Vanilla portal coordinate limit.
+    write_var_int(payload, 0);  // Warning distance
+    write_var_int(payload, 0);  // Warning time
+    return frame_packet(0x25, payload);
+}
+
 Bytes default_spawn() {
     Bytes payload;
     // Position packs X in the high 26 bits, then Z in 26 bits, then Y in 12 bits.
     const auto packed_y = std::int64_t{kSpawnY} & 0xFFF;  // Preserve only Y's low 12 bits.
-    write_long(payload, (std::int64_t{8} << 38) | (std::int64_t{8} << 12) | packed_y);
+    write_long(payload, (std::int64_t{kSpawnBlock} << 38) |
+                        (std::int64_t{kSpawnBlock} << 12) | packed_y);
     write_float(payload, 0.0F);
     return frame_packet(0x56, payload);
 }
 
 Bytes spawn_position() {
+    const auto spawn = spawn_player_movement();
     Bytes payload;
-    write_double(payload, 8.5);
-    write_double(payload, kSpawnY);
-    write_double(payload, 8.5);
-    write_float(payload, 0.0F);  // Yaw
-    write_float(payload, 0.0F);  // Pitch
+    write_double(payload, spawn.x);
+    write_double(payload, spawn.y);
+    write_double(payload, spawn.z);
+    write_float(payload, spawn.yaw);
+    write_float(payload, spawn.pitch);
     write_byte(payload, 0);      // All coordinates are absolute.
     write_var_int(payload, kSpawnTeleportId);
     return frame_packet(0x40, payload);
@@ -218,9 +236,10 @@ std::array<Bytes, 5> make_world_registries() {
     };
 }
 
-std::array<Bytes, 9> make_world_entry_packets() {
+std::array<Bytes, 10> make_world_entry_packets() {
     const Bytes batch_size{1};
-    return {play_login(), initial_health(), chunk_center(), default_spawn(), spawn_position(),
+    return {play_login(), initial_health(), chunk_center(), initialize_world_border(),
+            default_spawn(), spawn_position(),
             start_waiting_for_chunks(), frame_packet(0x0D, {}), platform_chunk(),
             frame_packet(0x0C, batch_size)};
 }
@@ -236,6 +255,46 @@ void expect_spawn_confirmation(const Packet& packet) {
     if (reader.read_var_int() != kSpawnTeleportId || !reader.empty()) {
         throw ProtocolError("invalid spawn teleport acknowledgement");
     }
+}
+
+void expect_chunk_batch_received(const Packet& packet) {
+    BufferReader reader(packet.payload);
+    const float desired_chunks_per_tick = reader.read_float();
+    if (!std::isfinite(desired_chunks_per_tick) || desired_chunks_per_tick <= 0 || !reader.empty()) {
+        throw ProtocolError("invalid chunk batch acknowledgement");
+    }
+}
+
+PlayerMovement spawn_player_movement() {
+    return {kSpawnBlock + 0.5, kSpawnY, kSpawnBlock + 0.5};
+}
+
+PlayerMovement parse_player_movement(const Packet& packet, PlayerMovement previous) {
+    BufferReader reader(packet.payload);
+    // Each movement packet replaces only the fields it carries.
+    if (packet.id == 0x1A || packet.id == 0x1B) {
+        previous.x = reader.read_double();
+        previous.y = reader.read_double();
+        previous.z = reader.read_double();
+    }
+    if (packet.id == 0x1B || packet.id == 0x1C) {
+        previous.yaw = reader.read_float();
+        previous.pitch = reader.read_float();
+    }
+    previous.on_ground = reader.read_byte() != 0;
+
+    constexpr double vertical_limit = 20'000'000;
+    if (!reader.empty() || !std::isfinite(previous.x) || !std::isfinite(previous.y) ||
+        !std::isfinite(previous.z) || !std::isfinite(previous.yaw) ||
+        !std::isfinite(previous.pitch) || std::abs(previous.y) > vertical_limit) {
+        throw ProtocolError("invalid player movement");
+    }
+    return previous;
+}
+
+bool is_inside_world_border(const PlayerMovement& movement) {
+    return movement.x >= 0 && movement.x < kSectionWidth &&
+           movement.z >= 0 && movement.z < kSectionWidth;
 }
 
 std::int64_t parse_keep_alive_reply(const Packet& packet) {

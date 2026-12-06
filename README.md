@@ -2,7 +2,7 @@
 
 This C++20 server targets Minecraft Java Edition 1.21.1 (protocol 767). It
 listens on `127.0.0.1:25565` and handles server-list status, ping/pong, local
-offline Login and Configuration, and entry into a one-chunk static world.
+offline Login and Configuration, and entry into a bordered one-chunk world.
 
 ## Build and test
 
@@ -33,7 +33,7 @@ Then open Minecraft Java Edition 1.21.1, choose Multiplayer, add
 static world in Survival mode with full hearts and hunger. The expected spawn
 is at `(8.5, -60, 8.5)`, in the middle of a 16-by-16 grass surface. The chunk
 has one layer of bedrock at Y=-64, two layers of dirt, and one layer of grass
-blocks on top.
+blocks on top. The vanilla world border runs along the four edges of the chunk.
 
 Use `--hex-dump` to print bytes received and sent:
 
@@ -129,10 +129,11 @@ section uses a four-entry block palette for air, bedrock, dirt, and grass. The u
 sections contain only air, and every section uses the plains biome. The chunk
 includes heightmaps and light data for the flat grass surface.
 
-The server checks the spawn acknowledgement and periodically sends keep-alives.
-Movement reports, mining, and placement have no server-side effect yet. This
-milestone sends a fixed chunk at login. Loading more chunks as the player moves
-and tracking movement are part of the next phase.
+The server checks the spawn and chunk batch acknowledgements and periodically
+sends keep-alives. It tracks each player's position, look direction, and ground
+state after spawn acknowledgement. It keeps the last in-bounds state if the
+client reports a position outside the border. Each session receives one chunk
+at login. Player visibility, mining, and placement are future work.
 
 Packet definitions were checked against the Minecraft Wiki's protocol packet and
 server-list-ping documentation for protocol 767:
@@ -151,8 +152,8 @@ When Python 3 is available at configure time, CTest also runs
 `tests/connection_tests.py` against the built server. This test checks that a
 second client can finish while the first has sent only part of a handshake. It
 also verifies the session limit, idle disconnects, reuse of worker slots, and
-the Login and Configuration exchange, the Play spawn and lit chunk, and two
-successive keep-alives. It checks wrong protocol versions, incomplete UUIDs,
+the Login and Configuration exchange, the Play spawn, the border packet, the
+single lit chunk, and two successive keep-alives. It checks wrong protocol versions, incomplete UUIDs,
 a missing core pack, and out-of-order configuration.
 It can be run directly with
 `python3 tests/connection_tests.py ./build/minecraft_server`.

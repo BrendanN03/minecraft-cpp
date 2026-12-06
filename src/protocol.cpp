@@ -88,6 +88,18 @@ std::uint16_t BufferReader::read_unsigned_short() {
     return static_cast<std::uint16_t>((high << 8U) | low);
 }
 
+float BufferReader::read_float() {
+    std::uint32_t bits = 0;
+    for (int i = 0; i < 4; ++i) {
+        bits = (bits << 8U) | static_cast<std::uint32_t>(read_byte());
+    }
+    return std::bit_cast<float>(bits);
+}
+
+double BufferReader::read_double() {
+    return std::bit_cast<double>(read_long());
+}
+
 std::int64_t BufferReader::read_long() {
     if (remaining() < 8) {
         throw ProtocolError("unexpected end of buffer while reading long");

@@ -208,6 +208,8 @@ struct PlaySession {
     std::int64_t keep_alive_id{};
     bool awaiting_keep_alive{};
     bool spawn_confirmed{};
+    bool awaiting_chunk_batch{true};
+    PlayerMovement movement{spawn_player_movement()};
 };
 
 void service_play_keep_alive(int descriptor, PlaySession& play, const ServerOptions& options) {
@@ -315,14 +317,24 @@ bool process_packet(int descriptor, const Packet& packet, ConnectionState& state
                     play.spawn_confirmed = true;
                     log(std::cout, "[PLAY] Client acknowledged the spawn position");
                 }
+            } else if (packet.id == 0x08) {
+                if (!play.awaiting_chunk_batch) {
+                    throw ProtocolError("unexpected chunk batch acknowledgement");
+                }
+                expect_chunk_batch_received(packet);
+                play.awaiting_chunk_batch = false;
             } else if (packet.id == 0x18) {
                 if (!play.awaiting_keep_alive || parse_keep_alive_reply(packet) != play.keep_alive_id) {
                     throw ProtocolError("unexpected Play keep-alive reply");
                 }
                 play.awaiting_keep_alive = false;
                 play.next_keep_alive = SessionClock::now() + kKeepAliveInterval;
+            } else if (play.spawn_confirmed && packet.id >= 0x1A && packet.id <= 0x1D) {
+                const auto movement = parse_player_movement(packet, play.movement);
+                if (is_inside_world_border(movement)) {
+                    play.movement = movement;
+                }
             }
-            // Movement and gameplay packets do not change this static world.
             return true;
         }
     }

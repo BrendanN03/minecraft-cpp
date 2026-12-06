@@ -251,6 +251,10 @@ def check_world_entry(client, stream):
     check_play_login(stream)
     assert expect_packet(stream, 0x5D).read() == struct.pack(">fBf", 20, 20, 5)
     assert expect_packet(stream, 0x54).read() == b"\x00\x00"
+    border = expect_packet(stream, 0x25)
+    assert struct.unpack(">dddd", read_exact(border, 32)) == (8, 8, 16, 16)
+    assert tuple(read_var_int(border) for _ in range(4)) == (0, 29_999_984, 0, 0)
+    assert border.read() == b""
     assert expect_packet(stream, 0x56).read() == struct.pack(">Qf", (8 << 38) | (8 << 12) | (-60 & 0xFFF), 0)
     spawn = expect_packet(stream, 0x40)
     assert struct.unpack(">dddffB", read_exact(spawn, 33)) == (8.5, -60.0, 8.5, 0.0, 0.0, 0)
@@ -261,7 +265,13 @@ def check_world_entry(client, stream):
     assert expect_packet(stream, 0x0D).read() == b""
     check_flat_chunk(stream)
     assert expect_packet(stream, 0x0C).read() == b"\x01"
+    client.sendall(
+        frame(0x08, struct.pack(">f", 8))
+        + frame(0x1B, struct.pack(">dddff?", 15.5, -60, 8.5, 90, 10, True))
+        + frame(0x1A, struct.pack(">ddd?", 16.5, -60, 8.5, True))
+    )
 
+    # Moving, even past the border in this synthetic client, sends no new chunks.
     client.settimeout(12)
     first = expect_packet(stream, 0x26).read()
     assert first == struct.pack(">q", 1)
@@ -317,4 +327,4 @@ if __name__ == "__main__":
     test_independent_sessions(sys.argv[1])
     test_capacity_and_timeout(sys.argv[1])
     test_login_and_configuration(sys.argv[1])
-    print("Concurrent sessions, login, configuration, world entry, and keep-alive passed")
+    print("Concurrent sessions, login, configuration, bordered world entry, and keep-alive passed")

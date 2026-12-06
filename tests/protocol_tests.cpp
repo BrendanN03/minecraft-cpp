@@ -1,6 +1,7 @@
 #include "packet.hpp"
 #include "protocol.hpp"
 #include "status.hpp"
+#include "world.hpp"
 
 #include <array>
 #include <cstdint>
@@ -155,6 +156,37 @@ void test_ping_round_trip() {
     CHECK(reader.empty());
 }
 
+void test_movement_reports() {
+    const auto spawn = minecraft::spawn_player_movement();
+    minecraft::Packet look{0x1C, {}};
+    minecraft::write_float(look.payload, -90.5F);
+    minecraft::write_float(look.payload, 20.25F);
+    minecraft::write_byte(look.payload, 1);
+    const auto turned = minecraft::parse_player_movement(look, spawn);
+    CHECK(turned.x == spawn.x && turned.y == spawn.y && turned.z == spawn.z);
+    CHECK(turned.yaw == -90.5F && turned.pitch == 20.25F && turned.on_ground);
+
+    minecraft::Packet position{0x1A, {}};
+    minecraft::write_double(position.payload, 15.875);
+    minecraft::write_double(position.payload, -59.75);
+    minecraft::write_double(position.payload, 0.125);
+    minecraft::write_byte(position.payload, 0);
+    const auto moved = minecraft::parse_player_movement(position, turned);
+    CHECK(moved.x == 15.875 && moved.y == -59.75 && moved.z == 0.125);
+    CHECK(moved.yaw == turned.yaw && moved.pitch == turned.pitch && !moved.on_ground);
+    CHECK(minecraft::is_inside_world_border(moved));
+    CHECK(minecraft::is_inside_world_border({0, moved.y, 0}));
+    CHECK(!minecraft::is_inside_world_border({16, moved.y, moved.z}));
+    CHECK(!minecraft::is_inside_world_border({moved.x, moved.y, 16}));
+    CHECK(!minecraft::is_inside_world_border({-0.125, moved.y, moved.z}));
+    CHECK(!minecraft::is_inside_world_border({moved.x, moved.y, -0.125}));
+
+    position.payload.pop_back();
+    CHECK_PROTOCOL_ERROR(minecraft::parse_player_movement(position, turned));
+    look.payload.push_back(0);
+    CHECK_PROTOCOL_ERROR(minecraft::parse_player_movement(look, spawn));
+}
+
 }  // namespace
 
 int main() {
@@ -164,6 +196,7 @@ int main() {
     test_packet_framing_and_fragmentation();
     test_malformed_packets();
     test_ping_round_trip();
+    test_movement_reports();
 
     if (failures != 0) {
         std::cerr << failures << " test(s) failed\n";

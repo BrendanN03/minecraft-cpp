@@ -26,6 +26,8 @@ public:
 
     Byte read_byte();
     std::uint16_t read_unsigned_short();
+    float read_float();
+    double read_double();
     std::int64_t read_long();
     std::int32_t read_var_int();
     std::string read_string(std::size_t max_characters = 32'767);
