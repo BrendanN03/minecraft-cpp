@@ -1,5 +1,6 @@
 #include "server.hpp"
 
+#include "cash_chicken.hpp"
 #include "login.hpp"
 #include "packet.hpp"
 #include "protocol.hpp"
@@ -14,6 +15,7 @@
 #include <chrono>
 #include <csignal>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -208,6 +210,8 @@ struct PlaySession {
     std::int64_t keep_alive_id{};
     bool awaiting_keep_alive{};
     bool spawn_confirmed{};
+    WorldPosition player_position = world_spawn();
+    std::int32_t wallet_dollars{};
 };
 
 void service_play_keep_alive(int descriptor, PlaySession& play, const ServerOptions& options) {
@@ -304,6 +308,9 @@ bool process_packet(int descriptor, const Packet& packet, ConnectionState& state
             for (const auto& frame : make_world_entry_packets()) {
                 send_packet(descriptor, frame, options);
             }
+            for (const auto& frame : make_cash_chicken_intro()) {
+                send_packet(descriptor, frame, options);
+            }
             play.next_keep_alive = SessionClock::now() + kKeepAliveInterval;
             state = ConnectionState::play;
             return true;
@@ -321,8 +328,13 @@ bool process_packet(int descriptor, const Packet& packet, ConnectionState& state
                 }
                 play.awaiting_keep_alive = false;
                 play.next_keep_alive = SessionClock::now() + kKeepAliveInterval;
+            } else if (play.spawn_confirmed && (packet.id == 0x1A || packet.id == 0x1B)) {
+                play.player_position = parse_player_position(packet);
+            } else if (packet.id == 0x16 && play.spawn_confirmed &&
+                       is_cash_chicken_punch(packet, play.player_position) &&
+                       play.wallet_dollars < std::numeric_limits<std::int32_t>::max()) {
+                send_packet(descriptor, make_wallet_score(++play.wallet_dollars), options);
             }
-            // Movement and gameplay packets do not change this static world.
             return true;
         }
     }

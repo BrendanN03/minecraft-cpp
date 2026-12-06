@@ -99,6 +99,16 @@ std::int64_t BufferReader::read_long() {
     return std::bit_cast<std::int64_t>(bits);
 }
 
+float BufferReader::read_float() {
+    const auto high = static_cast<std::uint32_t>(read_unsigned_short());
+    const auto low = static_cast<std::uint32_t>(read_unsigned_short());
+    return std::bit_cast<float>((high << 16U) | low);
+}
+
+double BufferReader::read_double() {
+    return std::bit_cast<double>(read_long());
+}
+
 std::int32_t BufferReader::read_var_int() {
     // Each byte contributes seven bits, starting with the least significant group.
     // Its high bit signals that another byte follows.

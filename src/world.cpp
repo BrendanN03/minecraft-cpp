@@ -82,10 +82,11 @@ Bytes default_spawn() {
 }
 
 Bytes spawn_position() {
+    const auto spawn = world_spawn();
     Bytes payload;
-    write_double(payload, 8.5);
-    write_double(payload, kSpawnY);
-    write_double(payload, 8.5);
+    write_double(payload, spawn.x);
+    write_double(payload, spawn.y);
+    write_double(payload, spawn.z);
     write_float(payload, 0.0F);  // Yaw
     write_float(payload, 0.0F);  // Pitch
     write_byte(payload, 0);      // All coordinates are absolute.
@@ -200,6 +201,10 @@ Bytes platform_chunk() {
 
 }  // namespace
 
+WorldPosition world_spawn() noexcept {
+    return {8.5, kSpawnY, 8.5};
+}
+
 std::array<Bytes, 5> make_world_registries() {
     return {
         registry("dimension_type", {"overworld"}),
@@ -208,12 +213,14 @@ std::array<Bytes, 5> make_world_registries() {
         // The official client requires these two registries to be nonempty.
         registry("wolf_variant", {"pale"}),
         registry("painting_variant", {"kebab"}),
-        // The client preloads these damage sources when it creates a level.
+        // The client preloads common damage sources when it creates a level.
+        // Its local punch handler also resolves player_attack, even for an indestructible target.
         registry("damage_type", {
             "in_fire", "campfire", "lightning_bolt", "on_fire", "lava", "hot_floor",
             "in_wall", "cramming", "drown", "starve", "cactus", "fall", "fly_into_wall",
             "out_of_world", "generic", "magic", "wither", "dragon_breath", "dry_out",
             "sweet_berry_bush", "freeze", "stalagmite", "outside_border", "generic_kill",
+            "player_attack",
         }),
     };
 }

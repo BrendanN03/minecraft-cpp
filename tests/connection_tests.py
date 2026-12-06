@@ -72,6 +72,12 @@ def read_string(stream):
     return read_exact(stream, read_var_int(stream)).decode("utf-8")
 
 
+def read_plain_component(stream):
+    assert read_exact(stream, 1) == b"\x08"  # Unnamed network NBT string
+    length = struct.unpack(">H", read_exact(stream, 2))[0]
+    return read_exact(stream, length).decode("ascii")
+
+
 def expect_packet(stream, expected_id):
     packet_id, body = read_packet(stream)
     assert packet_id == expected_id, f"expected 0x{expected_id:02x}, got 0x{packet_id:02x}"
@@ -179,8 +185,9 @@ def check_world_registries(stream):
     assert registries["minecraft:worldgen/biome"] == ["minecraft:plains", "minecraft:taiga"]
     assert registries["minecraft:wolf_variant"] == ["minecraft:pale"]
     assert registries["minecraft:painting_variant"] == ["minecraft:kebab"]
-    assert len(registries["minecraft:damage_type"]) == 24
-    assert "minecraft:generic" in registries["minecraft:damage_type"]
+    damage_types = registries["minecraft:damage_type"]
+    assert "minecraft:generic" in damage_types
+    assert "minecraft:player_attack" in damage_types, "vanilla punches require player_attack"
 
 
 def check_play_login(stream):
@@ -262,6 +269,53 @@ def check_world_entry(client, stream):
     check_flat_chunk(stream)
     assert expect_packet(stream, 0x0C).read() == b"\x01"
 
+
+def check_wallet_score(stream, dollars):
+    score = expect_packet(stream, 0x61)
+    assert read_string(score) == "cash_balance" and read_string(score) == "cash_wallet"
+    assert read_var_int(score) == dollars
+    assert read_exact(score, 1) == b"\x01" and read_plain_component(score) == "Balance"
+    assert read_exact(score, 2) == b"\x01\x02"  # Fixed score number format
+    assert read_plain_component(score) == f"${dollars}" and score.read() == b""
+
+
+def check_cash_chicken_intro(stream):
+    spawn = expect_packet(stream, 0x01)
+    assert read_var_int(spawn) == 2
+    read_exact(spawn, 16)  # UUID
+    assert read_var_int(spawn) == 19  # Chicken
+    assert spawn.read() == struct.pack(">dddBBBBhhh", 8.5, -60.0, 11.5, 0, 128, 128, 0, 0, 0, 0)
+
+    attributes = expect_packet(stream, 0x75)
+    assert tuple(read_var_int(attributes) for _ in range(3)) == (2, 1, 24)
+    assert attributes.read() == struct.pack(">dB", 4, 0)
+
+    objective = expect_packet(stream, 0x5E)
+    assert read_string(objective) == "cash_wallet" and read_exact(objective, 1) == b"\x00"
+    assert read_plain_component(objective) == "Wallet" and objective.read() == b"\x00\x00"
+    check_wallet_score(stream, 0)
+    display = expect_packet(stream, 0x57)
+    assert read_var_int(display) == 1 and read_string(display) == "cash_wallet"
+    assert display.read() == b""
+
+
+CHICKEN_PUNCH = frame(0x16, b"\x02\x01\x00")
+
+
+def check_punches(client, stream):
+    client.sendall(
+        frame(0x16, b"\x02\x00\x00\x00")  # Right-click
+        + frame(0x16, b"\x01\x01\x00")  # Attack on a different entity
+        + frame(0x1A, struct.pack(">dddB", 0.5, -60, 0.5, 1))  # Out of reach
+        + CHICKEN_PUNCH
+        + frame(0x1B, struct.pack(">dddffB", 8.5, -60, 8.5, 0, 0, 1))  # In reach
+        + CHICKEN_PUNCH * 2
+    )
+    check_wallet_score(stream, 1)
+    check_wallet_score(stream, 2)
+
+
+def check_keep_alive(client, stream):
     client.settimeout(12)
     first = expect_packet(stream, 0x26).read()
     assert first == struct.pack(">q", 1)
@@ -286,6 +340,21 @@ def test_login_and_configuration(executable):
 
             client.sendall(frame(0x03))
             check_world_entry(client, stream)
+            check_cash_chicken_intro(stream)
+            check_punches(client, stream)
+            with connect(port) as other, other.makefile("rb") as other_stream:
+                start_configuration(other, other_stream, port)
+                other.sendall(CORE_PACK_REPLY)
+                check_world_registries(other_stream)
+                assert expect_packet(other_stream, 0x03).read() == b""
+                other.sendall(frame(0x03))
+                check_world_entry(other, other_stream)
+                check_cash_chicken_intro(other_stream)
+                other.sendall(CHICKEN_PUNCH)
+                check_wallet_score(other_stream, 1)
+            client.sendall(CHICKEN_PUNCH)
+            check_wallet_score(stream, 3)
+            check_keep_alive(client, stream)
 
         with connect(port) as client, client.makefile("rb") as stream:
             start_configuration(client, stream, port)
@@ -317,4 +386,4 @@ if __name__ == "__main__":
     test_independent_sessions(sys.argv[1])
     test_capacity_and_timeout(sys.argv[1])
     test_login_and_configuration(sys.argv[1])
-    print("Concurrent sessions, login, configuration, world entry, and keep-alive passed")
+    print("Concurrent sessions, login, world entry, chicken punches, wallets, and keep-alives passed")

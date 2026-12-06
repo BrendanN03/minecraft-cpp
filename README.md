@@ -35,6 +35,11 @@ is at `(8.5, -60, 8.5)`, in the middle of a 16-by-16 grass surface. The chunk
 has one layer of bedrock at Y=-64, two layers of dirt, and one layer of grass
 blocks on top.
 
+A giant chicken stands three blocks ahead of spawn. Left-click it from within
+reach to add $1 to your Wallet sidebar. The chicken stays in place, and attacks
+leave its health untouched. Each connection starts with its own $0 balance,
+which resets on reconnect.
+
 Use `--hex-dump` to print bytes received and sent:
 
 ```sh
@@ -130,9 +135,11 @@ sections contain only air, and every section uses the plains biome. The chunk
 includes heightmaps and light data for the flat grass surface.
 
 The server checks the spawn acknowledgement and periodically sends keep-alives.
-Movement reports, mining, and placement have no server-side effect yet. This
-milestone sends a fixed chunk at login. Loading more chunks as the player moves
-and tracking movement are part of the next phase.
+The Cash Chicken uses a vanilla chicken entity and a scale attribute of 4.
+The server keeps the latest valid position report for the reach check. An
+in-range attack on the chicken increments the session balance and sends an
+updated scoreboard row. Terrain stays fixed. General movement simulation,
+additional chunks, mining, and placement are separate work.
 
 Packet definitions were checked against the Minecraft Wiki's protocol packet and
 server-list-ping documentation for protocol 767:
@@ -151,8 +158,9 @@ When Python 3 is available at configure time, CTest also runs
 `tests/connection_tests.py` against the built server. This test checks that a
 second client can finish while the first has sent only part of a handshake. It
 also verifies the session limit, idle disconnects, reuse of worker slots, and
-the Login and Configuration exchange, the Play spawn and lit chunk, and two
-successive keep-alives. It checks wrong protocol versions, incomplete UUIDs,
+the Login and Configuration exchange, the Play spawn and lit chunk, the
+chicken and its scale, per-session balances, valid and rejected punches, and
+two successive keep-alives. It checks wrong protocol versions, incomplete UUIDs,
 a missing core pack, and out-of-order configuration.
 It can be run directly with
 `python3 tests/connection_tests.py ./build/minecraft_server`.
