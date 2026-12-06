@@ -9,20 +9,12 @@ namespace minecraft {
 namespace {
 
 constexpr char kWorldId[] = "cpp_server:flat_survival";
-constexpr int kWorldMinY = -64;
 constexpr int kChunkSections = 24;  // Overworld y=-64 through y=319.
 constexpr int kSectionWidth = 16;
 constexpr int kBlocksPerLayer = kSectionWidth * kSectionWidth;
-// Indices into the ground section's block palette, from bottom to top.
-constexpr std::array kGroundLayers{1, 2, 2, 3};
-constexpr int kGroundHeight = static_cast<int>(kGroundLayers.size());
-constexpr int kSpawnY = kWorldMinY + kGroundHeight;
-constexpr int kSpawnBlock = kSectionWidth / 2;
-// Global block state IDs from the Minecraft 1.21.1 client registry.
-constexpr std::int32_t kAirState = 0;
-constexpr std::int32_t kBedrockState = 79;
-constexpr std::int32_t kDirtState = 10;
-constexpr std::int32_t kGrassBlockState = 9;  // Default state, without snow.
+static_assert(terrain::kWidth == kSectionWidth);  // The terrain fits in one Java chunk.
+// Java 1.21.1 block state IDs, in terrain::Block order (grass without snow).
+constexpr std::array<std::int32_t, 4> kGroundPalette{0, 79, 10, 9};
 constexpr std::int32_t kPlainsBiome = 0; // First entry in the biome registry below.
 
 Bytes registry(std::string_view name, std::initializer_list<std::string_view> entries) {
@@ -77,10 +69,10 @@ Bytes chunk_center() {
 Bytes initialize_world_border() {
     Bytes payload;
     // The only chunk covers blocks 0 through 15 on both horizontal axes.
-    write_double(payload, kSpawnBlock);  // Center X
-    write_double(payload, kSpawnBlock);  // Center Z
-    write_double(payload, kSectionWidth);  // Starting diameter
-    write_double(payload, kSectionWidth);  // Target diameter
+    write_double(payload, terrain::kWidth / 2.0);  // Center X
+    write_double(payload, terrain::kWidth / 2.0);  // Center Z
+    write_double(payload, terrain::kWidth);  // Starting diameter
+    write_double(payload, terrain::kWidth);  // Target diameter
     write_byte(payload, 0);  // Zero transition time as a VarLong.
     write_var_int(payload, 29'999'984);  // Vanilla portal coordinate limit.
     write_var_int(payload, 0);  // Warning distance
@@ -91,9 +83,9 @@ Bytes initialize_world_border() {
 Bytes default_spawn() {
     Bytes payload;
     // Position packs X in the high 26 bits, then Z in 26 bits, then Y in 12 bits.
-    const auto packed_y = std::int64_t{kSpawnY} & 0xFFF;  // Preserve only Y's low 12 bits.
-    write_long(payload, (std::int64_t{kSpawnBlock} << 38) |
-                        (std::int64_t{kSpawnBlock} << 12) | packed_y);
+    const auto spawn = terrain::kSpawnBlock;
+    const auto packed_y = std::int64_t{spawn.y} & 0xFFF;  // Preserve only Y's low 12 bits.
+    write_long(payload, (std::int64_t{spawn.x} << 38) | (std::int64_t{spawn.z} << 12) | packed_y);
     write_float(payload, 0.0F);
     return frame_packet(0x56, payload);
 }
@@ -123,46 +115,65 @@ void write_single_value_palette(Bytes& sections, std::int32_t value) {
     write_var_int(sections, 0);  // No packed data longs in a singleton palette.
 }
 
-void write_ground_palette(Bytes& sections) {
-    constexpr std::array palette{kAirState, kBedrockState, kDirtState, kGrassBlockState};
+void write_ground_section(Bytes& sections) {
     constexpr int bits_per_block = 4;  // Minimum for an indirect block palette.
-    constexpr int rows_per_section = kSectionWidth * kSectionWidth;
+    std::array<std::int64_t, kBlocksPerLayer> rows{};
+    std::uint16_t solid_blocks = 0;
+    // Each 16-block row fills one 64-bit word, with X in the low bits first.
+    for (int y = 0; y < kSectionWidth; ++y) {
+        for (int z = 0; z < kSectionWidth; ++z) {
+            auto& row = rows[static_cast<std::size_t>(y * kSectionWidth + z)];
+            for (int x = 0; x < kSectionWidth; ++x) {
+                const auto block = terrain::block_at({x, terrain::kMinY + y, z});
+                row |= static_cast<std::int64_t>(block) << (x * bits_per_block);
+                solid_blocks += block != terrain::Block::air;
+            }
+        }
+    }
+
+    write_unsigned_short(sections, solid_blocks);
     write_byte(sections, bits_per_block);
-    write_var_int(sections, static_cast<std::int32_t>(palette.size()));
-    for (const auto state : palette) {
+    write_var_int(sections, static_cast<std::int32_t>(kGroundPalette.size()));
+    for (const auto state : kGroundPalette) {
         write_var_int(sections, state);
     }
 
-    // X varies fastest. Each 16-block row fills one 64-bit word.
-    write_var_int(sections, rows_per_section);
-    for (int y = 0; y < kSectionWidth; ++y) {
-        const int index = y < kGroundHeight ? kGroundLayers[static_cast<std::size_t>(y)] : 0;
-        std::int64_t row = 0;
-        for (int x = 0; x < kSectionWidth; ++x) {
-            row |= std::int64_t{index} << (x * bits_per_block);
-        }
-        for (int z = 0; z < kSectionWidth; ++z) {
-            write_long(sections, row);
-        }
+    write_var_int(sections, static_cast<std::int32_t>(rows.size()));
+    for (const auto row : rows) {
+        write_long(sections, row);
     }
 }
 
 void write_heightmap(Bytes& payload, std::string_view name) {
     constexpr int heights_per_long = 7;
-    constexpr int columns = 16 * 16;
+    constexpr int columns = kBlocksPerLayer;
     constexpr int height_bits = 9;
-    constexpr int platform_height = kSpawnY - kWorldMinY;
     write_byte(payload, 0x0C);  // NBT TAG_Long_Array
     write_unsigned_short(payload, static_cast<std::uint16_t>(name.size()));
     payload.insert(payload.end(), name.begin(), name.end());
     write_int(payload, (columns + heights_per_long - 1) / heights_per_long);
-    // Each column has the same height. Entries stay wholly inside their 64-bit word.
+    // Entries stay wholly inside their 64-bit word.
     for (int column = 0; column < columns; column += heights_per_long) {
         std::int64_t packed = 0;
         for (int index = 0; index < heights_per_long && column + index < columns; ++index) {
-            packed |= std::int64_t{platform_height} << (height_bits * index);
+            const auto entry = column + index;
+            const auto height = terrain::column_height(entry % kSectionWidth, entry / kSectionWidth);
+            packed |= std::int64_t{height} << (height_bits * index);
         }
         write_long(payload, packed);
+    }
+}
+
+void write_ground_skylight(Bytes& payload) {
+    for (int y = 0; y < kSectionWidth; ++y) {
+        for (int z = 0; z < kSectionWidth; ++z) {
+            // Two adjacent light levels share a byte, with the first in the low nibble.
+            for (int x = 0; x < kSectionWidth; x += 2) {
+                const int low = y >= terrain::column_height(x, z) ? 15 : 0;
+                const int high = y >= terrain::column_height(x + 1, z) ? 15 : 0;
+                write_byte(payload, static_cast<Byte>(low | (high << 4)));
+            }
+        }
     }
 }
 
@@ -170,11 +181,10 @@ Bytes platform_chunk() {
     Bytes sections;
     for (int section = 0; section < kChunkSections; ++section) {
         if (section == 0) {
-            write_unsigned_short(sections, kGroundHeight * kBlocksPerLayer);
-            write_ground_palette(sections);
+            write_ground_section(sections);
         } else {
             write_unsigned_short(sections, 0);
-            write_single_value_palette(sections, kAirState);
+            write_single_value_palette(sections, java_block_state(terrain::Block::air));
         }
         write_single_value_palette(sections, kPlainsBiome);
     }
@@ -204,19 +214,21 @@ Bytes platform_chunk() {
     constexpr auto sky_arrays = std::popcount(static_cast<std::uint64_t>(sky_light_mask));
     write_var_int(payload, sky_arrays);
     constexpr int bytes_per_light_section = kBlocksPerLayer * kSectionWidth / 2;
-    constexpr int dark_ground_bytes = kGroundHeight * kBlocksPerLayer / 2;
-    for (int array = 0; array < sky_arrays; ++array) {
-        const int dark_bytes = array == 0 ? dark_ground_bytes : 0;
+    write_var_int(payload, bytes_per_light_section);
+    write_ground_skylight(payload);
+    for (int array = 1; array < sky_arrays; ++array) {
         write_var_int(payload, bytes_per_light_section);
-        payload.insert(payload.end(), static_cast<std::size_t>(dark_bytes), Byte{0});
-        payload.insert(payload.end(), static_cast<std::size_t>(bytes_per_light_section - dark_bytes),
-                       Byte{0xFF});  // Two full-bright values per byte.
+        payload.insert(payload.end(), bytes_per_light_section, Byte{0xFF});
     }
     write_var_int(payload, 0);  // Block-light array count
     return frame_packet(0x27, payload);
 }
 
 }  // namespace
+
+std::int32_t java_block_state(terrain::Block block) {
+    return kGroundPalette[static_cast<std::size_t>(block)];
+}
 
 std::array<Bytes, 5> make_world_registries() {
     return {
@@ -266,7 +278,8 @@ void expect_chunk_batch_received(const Packet& packet) {
 }
 
 PlayerMovement spawn_player_movement() {
-    return {kSpawnBlock + 0.5, kSpawnY, kSpawnBlock + 0.5};
+    const auto spawn = terrain::kSpawnBlock;
+    return {spawn.x + 0.5, static_cast<double>(spawn.y), spawn.z + 0.5};
 }
 
 PlayerMovement parse_player_movement(const Packet& packet, PlayerMovement previous) {
@@ -293,8 +306,7 @@ PlayerMovement parse_player_movement(const Packet& packet, PlayerMovement previo
 }
 
 bool is_inside_world_border(const PlayerMovement& movement) {
-    return movement.x >= 0 && movement.x < kSectionWidth &&
-           movement.z >= 0 && movement.z < kSectionWidth;
+    return terrain::contains_horizontal(movement.x, movement.z);
 }
 
 std::int64_t parse_keep_alive_reply(const Packet& packet) {

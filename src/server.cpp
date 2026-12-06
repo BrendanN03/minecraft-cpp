@@ -4,6 +4,7 @@
 #include "packet.hpp"
 #include "protocol.hpp"
 #include "status.hpp"
+#include "tycoon_java.hpp"
 #include "world.hpp"
 
 #include <arpa/inet.h>
@@ -177,19 +178,6 @@ Socket accept_client(int listening_descriptor) {
     }
 }
 
-void run_echo_connection(int descriptor, const ServerOptions& options) {
-    std::array<Byte, 4096> buffer{};
-    while (true) {
-        const auto received = receive(descriptor, buffer);
-        if (!received || *received == 0) {
-            return;
-        }
-        const auto bytes = std::span<const Byte>(buffer).first(*received);
-        log_dump("client -> echo", bytes, options.hexadecimal_dump);
-        send_all(descriptor, bytes);
-    }
-}
-
 enum class ConnectionState {
     handshaking,
     status_waiting_for_request,
@@ -210,6 +198,7 @@ struct PlaySession {
     bool spawn_confirmed{};
     bool awaiting_chunk_batch{true};
     PlayerMovement movement{spawn_player_movement()};
+    JavaTycoon tycoon;
 };
 
 void service_play_keep_alive(int descriptor, PlaySession& play, const ServerOptions& options) {
@@ -323,6 +312,9 @@ bool process_packet(int descriptor, const Packet& packet, ConnectionState& state
                 }
                 expect_chunk_batch_received(packet);
                 play.awaiting_chunk_batch = false;
+                for (const auto& frame : play.tycoon.introduction()) {
+                    send_packet(descriptor, frame, options);
+                }
             } else if (packet.id == 0x18) {
                 if (!play.awaiting_keep_alive || parse_keep_alive_reply(packet) != play.keep_alive_id) {
                     throw ProtocolError("unexpected Play keep-alive reply");
@@ -333,6 +325,14 @@ bool process_packet(int descriptor, const Packet& packet, ConnectionState& state
                 const auto movement = parse_player_movement(packet, play.movement);
                 if (is_inside_world_border(movement)) {
                     play.movement = movement;
+                }
+            } else if (play.spawn_confirmed && !play.awaiting_chunk_batch && packet.id == kPlayerActionPacketId) {
+                for (const auto& frame : play.tycoon.dig(packet, play.movement)) {
+                    send_packet(descriptor, frame, options);
+                }
+            } else if (play.spawn_confirmed && !play.awaiting_chunk_batch && packet.id == kUseItemOnPacketId) {
+                for (const auto& frame : play.tycoon.use_block(packet, play.movement)) {
+                    send_packet(descriptor, frame, options);
                 }
             }
             return true;
@@ -380,11 +380,7 @@ void handle_client(Socket client, const ServerOptions& options) {
     log(std::cout, "[NETWORK] Client connected");
     try {
         set_client_timeouts(client.get());
-        if (options.echo_mode) {
-            run_echo_connection(client.get(), options);
-        } else {
-            run_minecraft_connection(client.get(), options);
-        }
+        run_minecraft_connection(client.get(), options);
     } catch (const std::exception& error) {
         log(std::cerr, "[ERROR] ", error.what());
     }
@@ -409,8 +405,7 @@ Server::Server(ServerOptions options) : options_(std::move(options)) {}
 void Server::run() {
     std::signal(SIGPIPE, SIG_IGN);
     Socket listening_socket = make_listening_socket(options_);
-    std::cout << "[SERVER] Listening on " << options_.bind_address << ':' << options_.port
-              << (options_.echo_mode ? " (echo mode)" : "") << std::endl;
+    std::cout << "[SERVER] Listening on " << options_.bind_address << ':' << options_.port << std::endl;
 
     std::array<WorkerSlot, kMaxSessions> workers;
     while (true) {

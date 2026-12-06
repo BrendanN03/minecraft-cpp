@@ -1,6 +1,7 @@
 #pragma once
 
 #include "packet.hpp"
+#include "terrain.hpp"
 
 #include <array>
 
@@ -19,6 +20,7 @@ struct PlayerMovement {
 
 [[nodiscard]] std::array<Bytes, 5> make_world_registries();
 [[nodiscard]] std::array<Bytes, 10> make_world_entry_packets();
+[[nodiscard]] std::int32_t java_block_state(terrain::Block block);
 [[nodiscard]] Bytes make_play_keep_alive(std::int64_t id);
 void expect_spawn_confirmation(const Packet& packet);
 void expect_chunk_batch_received(const Packet& packet);

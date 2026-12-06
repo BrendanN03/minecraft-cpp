@@ -1,82 +1,27 @@
-# Minecraft C++ Server — Long-Term Project Vision
+# C++ Mining Tycoon — Project Vision
 
 ## Project objective
 
-My ultimate goal is to build a functional, lightweight Minecraft Java Edition server in modern C++ that is compatible with the official, unmodified Minecraft client.
+My goal is to build a single-player mining tycoon in modern C++ and publish a playable browser demo on my Netlify portfolio. Start in the existing bordered 16-by-16 world. The player mines a block at a designated spot, earns money, and uses that money to unlock the next block tier. Keep the first version small enough to complete that loop with one mining spot and a few tiers.
 
-This is a long-term personal project intended to be both educational and enjoyable. I want to eventually connect to my server, explore a world, play with friends, and implement custom gameplay features.
+Keep the existing Minecraft Java Edition 1.21.1 server and offline login working. For now, I want to join with the official client to test terrain, movement, and gameplay as it is implemented. The browser demo is the primary deliverable. Multiplayer synchronization, network chunk streaming, Bedrock support, and online account authentication are outside the current roadmap.
 
-The project is not intended to completely recreate the official Minecraft server or achieve full vanilla feature parity.
+## Architecture
+
+- Keep terrain and tycoon rules in C++ code that both builds can use. The gameplay code owns block tiers, payouts, balances, and unlock decisions.
+- The native server adapts Java Edition packets to gameplay actions and sends results back to the client. Preserve the existing handshake, offline login, configuration, and Play flow while using it as a local test harness.
+- The browser build compiles the shared C++ code to WebAssembly. React provides the page, menus, and HUD. A browser 3D renderer draws the world and updates the camera using local player input and simulation state. Use my portfolio's poker calculator as a reference for the React and WebAssembly integration.
+- Each browser visitor gets their own game. Netlify serves the static build, and the browser stores local progress. The demo does not require a running Minecraft server or an external database.
 
 ## Learning objectives
 
-I want to develop practical experience with:
+I have a strong computer science background and professional software engineering experience, but I am relatively new to C++ systems programming. I want to develop practical experience with:
 
-- Modern C++ and memory management.
-- Operating system abstractions and resource ownership.
-- Low-level TCP networking.
-- Binary protocols and serialization.
-- Multithreading and asynchronous I/O.
-- Concurrency and synchronization.
-- Event-driven architecture.
-- Performance optimization and profiling.
-- Game server architecture.
-- Persistent storage and world management.
-
-I have a strong computer science background and professional software engineering experience, but I am relatively new to C++ systems programming.
-
-## Long-term functional goals
-
-Eventually, the server should support:
-
-### Networking and protocol
-
-- Minecraft Java Edition 1.21.1 compatibility (protocol 767).
-- Multiple concurrent client connections.
-- Minecraft connection state management.
-- Player login and authentication.
-- Packet compression and encryption where required.
-- Keep-alive messages.
-- Efficient packet serialization and deserialization.
-- Graceful connection and disconnection handling.
-
-### World management
-
-- Loading and generating Minecraft worlds.
-- Chunk representation and serialization.
-- Chunk loading and unloading.
-- Sending relevant chunks to connected players.
-- Block placement and destruction.
-- Persistent world storage.
-
-### Game engine
-
-- A server-side game tick loop.
-- Player movement and position tracking.
-- Entity management.
-- Basic collision detection.
-- Inventory management.
-- Synchronization of game state between clients.
-- Server-authoritative game logic.
-
-### Multiplayer
-
-- Multiple players occupying the same world.
-- Players being able to see each other.
-- Broadcasting relevant world and entity updates.
-- Interest management based on player location.
-- Chat and basic commands.
-
-### Custom gameplay
-
-Once the foundational server works, I want to experiment with features such as:
-
-- Procedural world generation.
-- Custom game modes.
-- Custom mobs and AI behavior.
-- Dungeons and encounters.
-- Player abilities.
-- Economy systems.
+- Modern C++, explicit ownership, and memory management.
+- The JavaScript and WebAssembly boundary, including how data moves between C++ and the browser.
+- Game state, first-person movement, collision, and event-driven gameplay.
+- Local persistence, testing, and profiling.
+- Low-level TCP networking and binary protocols through the existing Java test path.
 
 ## Development philosophy
 
@@ -86,87 +31,48 @@ Prioritize the following, in order:
 2. Correctness.
 3. Simplicity and readability.
 4. Functional gameplay.
-5. Performance and scalability.
+5. Performance.
 
-Avoid premature optimization and unnecessary abstractions. Introduce architectural complexity only when there is a concrete problem that requires it.
+Use modern C++ practices, including RAII, explicit ownership, and const correctness. Keep gameplay, protocol serialization, rendering, and storage reasonably separated. Introduce architectural complexity only when a concrete feature needs it.
 
-For example, start with blocking networking before introducing concurrent connections, and understand the limitations of each approach before replacing it.
-
-Keep networking, protocol serialization, game logic, and world storage reasonably separated so that individual components can evolve independently.
-
-Use modern C++ practices, including RAII, explicit ownership, const correctness, and appropriate standard library abstractions.
+Start with actions that happen when the player mines or buys an upgrade. Use the browser's frame loop for controls and rendering. Add timed gameplay updates when a mechanic such as block respawn delays or passive income calls for them.
 
 ## Development roadmap
 
-The following roadmap describes the intended progression, not a request to implement everything immediately.
+### Implemented phases
 
-- Phase 1: Basic TCP server and echo mode.
-- Phase 2: Minecraft binary serialization and packet framing.
-- Phase 3: Handshake, server status, and ping/pong.
-- Phase 4: Concurrent connections and improved connection management.
-- Phase 5: Login and configuration protocol.
-- Phase 6: Entering a minimal static world.
-- Phase 7: Chunk transmission and player movement.
-- Phase 8: Multiplayer player synchronization.
-- Phase 9: Block interaction and world persistence.
-- Phase 10: Game tick loop, entities, and basic gameplay.
-- Phase 11: Performance improvements and custom gameplay features.
+- **Phase 1 — TCP server.** Accept local connections using POSIX sockets with RAII ownership.
+- **Phase 2 — Binary protocol and framing.** Read and write Minecraft data types and frame packets over the TCP byte stream.
+- **Phase 3 — Handshake and server status.** Support the server-list response and ping/pong.
+- **Phase 4 — Concurrent connections.** Give each client session its own worker.
+- **Phase 5 — Java login and configuration.** Keep the offline Java Edition 1.21.1 login path for local testing.
+- **Phase 6 — Enter the flat world.** Spawn the player in Survival and maintain the Play session with keep-alives.
+- **Phase 7 — Bordered world and movement tracking.** Send one flat chunk, set its four world borders, and record in-bounds movement.
+- **Phase 8 — Mining and payouts.** Breaking the designated block pays the player and replaces the block.
+- **Phase 9 — Block progression.** Spend money to upgrade the mining spot from dirt to clay to wool. The Java sidebar shows the current tier, payout, and balance.
 
-Adapt this roadmap as necessary based on protocol requirements and lessons learned.
+### Planned single-player tycoon
 
-## Existing implementations
+- **Phase 10 — Playable browser build.** Compile the shared C++ terrain and gameplay rules to WebAssembly. Add a React page with a first-person view, movement, collision, mining, and a HUD.
+- **Phase 11 — Local saves and deployment.** Restore balance and unlocked tiers from browser storage. Verify that a visitor can open the deployed Netlify page, play, and resume after a refresh.
 
-I am open to studying, adapting, or incorporating appropriately licensed code from existing open-source Minecraft server implementations, such as MCppServer and Cuberite.
-
-I do not need to reinvent every component, particularly when implementing complicated Minecraft-specific functionality provides little additional educational value.
-
-However:
-
-- Explain what any incorporated code does.
-- Preserve required licenses and attribution.
-- Avoid introducing large dependencies without discussing them.
-- Prioritize implementing foundational systems programming components myself.
+This roadmap guides future work. Implement only the phases I explicitly request.
 
 ## How to work with me
 
 Treat yourself as both a coding collaborator and a technical tutor.
 
-When implementing a feature:
-
-- Explain the problem it solves.
-- Explain the relevant C++, OS, networking, or game engine concepts.
+- Explain the problem a change solves and the relevant C++, networking, browser, or game engine concepts.
 - Explain significant implementation decisions and alternatives.
-- Keep changes small enough for me to understand.
-- Include tests where appropriate.
-- Identify limitations and future improvements.
-- Distinguish verified behavior from assumptions.
-
-Do not implement future roadmap phases without my explicit instruction.
-
-Do not refactor working code solely to prepare for hypothetical future features.
-
-Consult version-specific Minecraft protocol documentation when implementing packets. Do not assume protocol definitions are identical across Minecraft versions.
+- Keep changes small enough for me to understand. Include tests where appropriate and distinguish verified behavior from assumptions.
+- Consult version-specific Minecraft Java 1.21.1 protocol documentation when implementing packets for the native test server.
+- Explain any incorporated code, preserve its required licenses and attribution, and discuss large dependencies with me first.
+- Avoid refactoring working code solely for hypothetical future features.
 
 ## Current project status
 
-The project currently implements:
+Local `main` runs a Java Edition 1.21.1 server (protocol 767) on `127.0.0.1:25565` by default. It has RAII ownership of POSIX sockets, concurrent connection workers, binary packet framing, server-list status and ping/pong, offline login and configuration, and Play keep-alives. It sends one bordered flat Survival chunk and tracks each connection's reported movement.
 
-- A local TCP server using native POSIX sockets.
-- RAII socket ownership.
-- Blocking, single-threaded connection handling.
-- TCP echo mode.
-- Binary serialization and deserialization.
-- Minecraft VarInts and packet framing.
-- Handshake processing.
-- Server-list status responses.
-- Ping/pong latency measurement.
-- Protocol unit tests.
-- Hexadecimal network logging.
+The Java test path supports one mining spot, a per-session wallet, and block upgrades. Progress resets on reconnect. Browser gameplay and local saves are planned work.
 
-The server advertises Minecraft 1.21.1 and listens on 127.0.0.1:25565 by default.
-
-Local TCP protocol testing has passed. Official Minecraft client compatibility still requires manual verification.
-
-Use this document as persistent project context when making future implementation decisions.
-
-Do not implement anything new solely in response to this document.
+The chunk-streaming and Cash Chicken experiments are preserved on their feature branches.

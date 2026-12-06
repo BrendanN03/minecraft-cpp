@@ -12,7 +12,7 @@
 namespace {
 
 void print_usage(std::string_view program) {
-    std::cout << "Usage: " << program << " [--echo] [--hex-dump] [--port PORT]\n";
+    std::cout << "Usage: " << program << " [--hex-dump] [--port PORT]\n";
 }
 
 std::uint16_t parse_port(std::string_view text) {
@@ -31,9 +31,7 @@ int main(int argc, char* argv[]) {
         minecraft::ServerOptions options;
         for (int i = 1; i < argc; ++i) {
             const std::string_view argument(argv[i]);
-            if (argument == "--echo") {
-                options.echo_mode = true;
-            } else if (argument == "--hex-dump") {
+            if (argument == "--hex-dump") {
                 options.hexadecimal_dump = true;
             } else if (argument == "--port" && i + 1 < argc) {
                 options.port = parse_port(argv[++i]);

@@ -13,6 +13,8 @@ add_library(minecraft_core
     src/protocol.cpp
     src/server.cpp
     src/status.cpp
+    src/tycoon.cpp
+    src/tycoon_java.cpp
     src/world.cpp
 )
 

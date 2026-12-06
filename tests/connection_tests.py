@@ -211,14 +211,16 @@ def check_flat_chunk(stream):
             for (word,) in struct.iter_unpack(">Q", read_exact(body, 8 * array_length))
             for shift in range(0, 63, 9)
         ]
-        assert heights[:256] == [4] * 256
+        expected_heights = [4] * 256
+        expected_heights[11 * 16 + 8] = 5
+        assert heights[:256] == expected_heights
     assert read_exact(body, 1) == b"\x00"
 
     sections = io.BytesIO(read_exact(body, read_var_int(body)))
     for index in range(24):
         count = struct.unpack(">H", read_exact(sections, 2))[0]
         if index == 0:
-            assert count == 1024 and read_exact(sections, 1) == b"\x04"
+            assert count == 1025 and read_exact(sections, 1) == b"\x04"
             palette = [read_var_int(sections) for _ in range(read_var_int(sections))]
             assert palette == [0, 79, 10, 9]
             assert read_var_int(sections) == 256
@@ -227,7 +229,9 @@ def check_flat_chunk(stream):
                 for (word,) in struct.iter_unpack(">Q", read_exact(sections, 2048))
                 for shift in range(0, 64, 4)
             ]
-            assert states == [79] * 256 + [10] * (2 * 256) + [9] * 256 + [0] * (12 * 256)
+            expected = [79] * 256 + [10] * (2 * 256) + [9] * 256 + [0] * (12 * 256)
+            expected[4 * 256 + 11 * 16 + 8] = 10
+            assert states == expected
         else:
             assert count == 0 and read_exact(sections, 3) == b"\x00\x00\x00"
         assert read_exact(sections, 3) == b"\x00\x00\x00"  # Singleton plains biome
@@ -243,7 +247,10 @@ def check_flat_chunk(stream):
     for section in range(25):
         assert read_var_int(body) == 2048
         dark_bytes = 512 if section == 0 else 0
-        assert read_exact(body, 2048) == bytes(dark_bytes) + b"\xff" * (2048 - dark_bytes)
+        expected = bytearray(bytes(dark_bytes) + b"\xff" * (2048 - dark_bytes))
+        if section == 0:
+            expected[(4 * 256 + 11 * 16 + 8) // 2] = 0xF0
+        assert read_exact(body, 2048) == expected
     assert read_var_int(body) == 0 and body.read() == b""
 
 
@@ -270,6 +277,126 @@ def check_world_entry(client, stream):
         + frame(0x1B, struct.pack(">dddff?", 15.5, -60, 8.5, 90, 10, True))
         + frame(0x1A, struct.pack(">ddd?", 16.5, -60, 8.5, True))
     )
+    objective = expect_packet(stream, 0x5E)
+    assert read_string(objective) == "mining_tycoon"
+    assert objective.read() == b"\x00\x08\x00\x0dMining Tycoon\x00\x00"
+    check_wallet(stream, 0, "Dirt", 1)
+    display = expect_packet(stream, 0x57)
+    assert read_var_int(display) == 1 and read_string(display) == "mining_tycoon"
+    assert display.read() == b""
+    check_system_chat(stream, "Mine the raised Dirt block. Right-click it to upgrade.")
+
+
+MINE = (8 << 38) | (11 << 12) | (-60 & 0xFFF)
+
+
+def check_system_chat(stream, message):
+    body = expect_packet(stream, 0x6C)
+    assert read_exact(body, 1) == b"\x08"  # NBT TAG_String
+    length = struct.unpack(">H", read_exact(body, 2))[0]
+    assert read_exact(body, length).decode() == message
+    assert body.read() == b"\x00", "expected chat, without the action-bar overlay"
+
+
+def check_wallet(stream, balance, material, payout):
+    body = expect_packet(stream, 0x61)
+    assert read_string(body) == "mining_balance" and read_string(body) == "mining_tycoon"
+    assert read_var_int(body) == balance
+    for prefix, label in ((b"\x01", f"{material} (+${payout})"), (b"\x01\x02", f"${balance}")):
+        assert read_exact(body, len(prefix) + 1) == prefix + b"\x08"
+        length = struct.unpack(">H", read_exact(body, 2))[0]
+        assert read_exact(body, length).decode() == label
+    assert body.read() == b""
+
+
+def check_block_update(stream, position, state):
+    body = expect_packet(stream, 0x09)
+    assert struct.unpack(">Q", read_exact(body, 8))[0] == position
+    assert read_var_int(body) == state and body.read() == b""
+
+
+def check_tycoon(client, stream):
+    sequence = 0
+
+    def dig(action, position=MINE):
+        nonlocal sequence
+        sequence += 1
+        client.sendall(frame(0x24, struct.pack(">BQBB", action, position, 1, sequence)))
+        return sequence
+
+    def use():
+        nonlocal sequence
+        sequence += 1
+        client.sendall(frame(0x38, struct.pack(">BQBfff?B", 0, MINE, 1, 0.5, 1, 0.5, False, sequence)))
+        return sequence
+
+    def ack(expected):
+        assert expect_packet(stream, 0x05).read() == bytes([expected])
+
+    def finish_break(balance, material, state, payout):
+        finished = dig(2)
+        check_block_update(stream, MINE, state)
+        ack(finished)
+        check_wallet(stream, balance, material, payout)
+        return finished
+
+    # The outside-border report was discarded, so this start is still out of reach.
+    ack(dig(0))
+    finished = dig(2)
+    check_block_update(stream, MINE, 10)
+    ack(finished)
+    client.sendall(frame(0x1A, struct.pack(">ddd?", 8.5, -60, 8.5, True)))
+
+    # Cancelled breaks and ordinary terrain never pay.
+    ack(dig(0))
+    dig(1)
+    finished = dig(2)
+    check_block_update(stream, MINE, 10)
+    ack(finished)
+    grass = (8 << 38) | (9 << 12) | (-61 & 0xFFF)
+    ack(dig(0, grass))
+    finished = dig(2, grass)
+    check_block_update(stream, grass, 9)
+    ack(finished)
+
+    ack(use())
+    check_system_chat(stream, "Clay costs $10.")
+    ack(dig(0))
+    first_finish = finish_break(1, "Dirt", 10, 1)
+    # Holding left click can send consecutive finishes for the same target.
+    # Replaying a finish with the same sequence must not pay a second time.
+    client.sendall(frame(0x24, struct.pack(">BQBB", 2, MINE, 1, first_finish)))
+    finish_break(2, "Dirt", 10, 1)
+
+    # Cancel the active target after a successful series. A finish can only pay
+    # once the player starts targeting the mining block again.
+    dig(1)
+    finished = dig(2)
+    check_block_update(stream, MINE, 10)
+    ack(finished)
+    ack(dig(0))
+    for balance in range(3, 11):
+        finish_break(balance, "Dirt", 10, 1)
+    bought = use()
+    check_block_update(stream, MINE, 5798)
+    ack(bought)
+    check_wallet(stream, 0, "Clay", 3)
+    check_system_chat(stream, "Clay unlocked!")
+    # The upgraded block occupies the same target, so continued finishes pay at the new rate.
+    for balance in range(3, 31, 3):
+        finish_break(balance, "Clay", 5798, 3)
+    bought = use()
+    check_block_update(stream, MINE, 2047)
+    ack(bought)
+    check_wallet(stream, 0, "Wool", 8)
+    check_system_chat(stream, "Wool unlocked!")
+    ack(dig(0))
+    finish_break(8, "Wool", 2047, 8)
+    ack(use())
+    check_system_chat(stream, "You reached the final block tier.")
+
+
+def check_keep_alives(client, stream):
 
     # Moving, even past the border in this synthetic client, sends no new chunks.
     client.settimeout(12)
@@ -296,6 +423,8 @@ def test_login_and_configuration(executable):
 
             client.sendall(frame(0x03))
             check_world_entry(client, stream)
+            check_tycoon(client, stream)
+            check_keep_alives(client, stream)
 
         with connect(port) as client, client.makefile("rb") as stream:
             start_configuration(client, stream, port)
@@ -327,4 +456,4 @@ if __name__ == "__main__":
     test_independent_sessions(sys.argv[1])
     test_capacity_and_timeout(sys.argv[1])
     test_login_and_configuration(sys.argv[1])
-    print("Concurrent sessions, login, configuration, bordered world entry, and keep-alive passed")
+    print("Concurrent sessions, login, bordered world entry, mining, progression, and keep-alive passed")
