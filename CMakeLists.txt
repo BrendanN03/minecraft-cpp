@@ -4,6 +4,9 @@ project(minecraft_cpp VERSION 0.1.0 LANGUAGES CXX)
 
 option(MINECRAFT_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
+
 add_library(minecraft_core
     src/packet.cpp
     src/protocol.cpp
@@ -13,6 +16,7 @@ add_library(minecraft_core
 
 target_include_directories(minecraft_core PUBLIC src)
 target_compile_features(minecraft_core PUBLIC cxx_std_20)
+target_link_libraries(minecraft_core PRIVATE Threads::Threads)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(minecraft_core PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
@@ -37,4 +41,12 @@ if(BUILD_TESTING)
         target_compile_options(protocol_tests PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
     endif()
     add_test(NAME protocol_tests COMMAND protocol_tests)
+
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME connection_tests
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/connection_tests.py"
+                    "$<TARGET_FILE:minecraft_server>")
+        set_tests_properties(connection_tests PROPERTIES TIMEOUT 30)
+    endif()
 endif()

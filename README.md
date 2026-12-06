@@ -40,7 +40,9 @@ Use `--hex-dump` to print bytes received and sent:
 ./build/minecraft_server --hex-dump
 ```
 
-The process handles one connection at a time. Stop it with Ctrl-C.
+The server handles up to eight sessions concurrently. At capacity it closes
+new connections. A session closes after a five-second receive timeout. Stop the
+process with Ctrl-C.
 
 ### Echo mode and netcat
 
@@ -70,6 +72,11 @@ The listening socket stays open to accept later clients; the accepted socket is
 the connected byte stream used with `recv()` and `send()`. `close()` releases a
 descriptor. Here a small move-only RAII class calls `close()` automatically,
 including on exceptions.
+
+The accept loop moves each connected socket into a worker thread. Each worker
+owns its packet buffer and protocol state, so a stalled read only holds up that
+session. The accept loop joins finished workers before reusing their slots.
+Socket reads and writes use five-second I/O timeouts.
 
 TCP is a byte stream, not a message transport. A single `recv()` can contain part
 of a packet, exactly one packet, or several packets. `PacketStreamDecoder` keeps
@@ -114,6 +121,13 @@ The tests cover VarInts (including negative and malformed encodings), big-endian
 unsigned-short and long values, UTF-8 strings, framing, one-byte-at-a-time packet
 fragmentation, coalesced packets, invalid and oversized lengths, and the ping/pong
 payload round trip.
+
+When Python 3 is available at configure time, CTest also runs
+`tests/connection_tests.py` against the built server. This test checks that a
+second client can finish while the first has sent only part of a handshake. It
+also verifies the session limit, idle disconnects, and reuse of worker slots.
+It can be run directly with
+`python3 tests/connection_tests.py ./build/minecraft_server`.
 
 They do **not** prove compatibility with the official Minecraft client. That final
 check requires running the 1.21.1 client locally; until it has been performed,

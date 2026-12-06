@@ -5,21 +5,36 @@
 #include "status.hpp"
 
 #include <arpa/inet.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <cerrno>
 #include <csignal>
-#include <cstring>
 #include <iostream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <system_error>
+#include <thread>
 #include <unistd.h>
-
-#include <array>
 #include <utility>
 
 namespace minecraft {
 namespace {
+
+constexpr std::size_t kMaxSessions = 8;
+constexpr timeval kIoTimeout{.tv_sec = 5, .tv_usec = 0};
+std::mutex log_mutex;
+
+// Hold the lock for a whole message so worker logs do not interleave mid-line.
+template <typename... Parts>
+void log(std::ostream& output, const Parts&... parts) {
+    const std::lock_guard lock(log_mutex);
+    (output << ... << parts) << '\n';
+}
 
 // A Socket owns one file descriptor and closes it when it leaves scope.
 class Socket {
@@ -53,7 +68,34 @@ private:
 };
 
 [[noreturn]] void throw_system_error(std::string_view operation) {
-    throw std::runtime_error(std::string(operation) + ": " + std::strerror(errno));
+    const int error = errno;
+    throw std::system_error(error, std::generic_category(), std::string(operation));
+}
+
+void set_client_timeouts(int descriptor) {
+    if (::setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &kIoTimeout, sizeof(kIoTimeout)) < 0) {
+        throw_system_error("setsockopt(SO_RCVTIMEO)");
+    }
+    if (::setsockopt(descriptor, SOL_SOCKET, SO_SNDTIMEO, &kIoTimeout, sizeof(kIoTimeout)) < 0) {
+        throw_system_error("setsockopt(SO_SNDTIMEO)");
+    }
+}
+
+ssize_t receive(int descriptor, std::span<Byte> buffer) {
+    while (true) {
+        const ssize_t received = ::recv(descriptor, buffer.data(), buffer.size(), 0);
+        if (received >= 0) {
+            return received;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            log(std::cout, "[NETWORK] Client reached the receive timeout");
+            return 0;
+        }
+        throw_system_error("recv");
+    }
 }
 
 void send_all(int descriptor, std::span<const Byte> bytes) {
@@ -81,8 +123,7 @@ void send_all(int descriptor, std::span<const Byte> bytes) {
 
 void log_dump(std::string_view direction, std::span<const Byte> bytes, bool enabled) {
     if (enabled) {
-        std::cout << "[HEX] " << direction << " (" << bytes.size() << " bytes): "
-                  << hexadecimal(bytes) << '\n';
+        log(std::cout, "[HEX] ", direction, " (", bytes.size(), " bytes): ", hexadecimal(bytes));
     }
 }
 
@@ -119,7 +160,7 @@ Socket accept_client(int listening_descriptor) {
         if (descriptor >= 0) {
             return Socket(descriptor);
         }
-        if (errno != EINTR) {
+        if (errno != EINTR && errno != ECONNABORTED) {
             throw_system_error("accept");
         }
     }
@@ -128,15 +169,9 @@ Socket accept_client(int listening_descriptor) {
 void run_echo_connection(int descriptor, const ServerOptions& options) {
     std::array<Byte, 4096> buffer{};
     while (true) {
-        const ssize_t received = ::recv(descriptor, buffer.data(), buffer.size(), 0);
+        const ssize_t received = receive(descriptor, buffer);
         if (received == 0) {
             return;
-        }
-        if (received < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            throw_system_error("recv");
         }
         const auto bytes = std::span<const Byte>(buffer).first(static_cast<std::size_t>(received));
         log_dump("client -> echo", bytes, options.hexadecimal_dump);
@@ -155,17 +190,16 @@ bool process_packet(int descriptor, const Packet& packet, ConnectionState& state
                     const ServerOptions& options) {
     switch (state) {
         case ConnectionState::handshaking: {
-            std::cout << "[PACKET] Received handshake (0x00)\n";
+            log(std::cout, "[PACKET] Received handshake (0x00)");
             const Handshake handshake = parse_handshake(packet);
-            std::cout << "[HANDSHAKE] Protocol version: " << handshake.protocol_version << '\n'
-                      << "[HANDSHAKE] Address: " << handshake.server_address << ':'
-                      << handshake.server_port << '\n';
+            log(std::cout, "[HANDSHAKE] Protocol version: ", handshake.protocol_version,
+                "\n[HANDSHAKE] Address: ", handshake.server_address, ':', handshake.server_port);
             if (handshake.next_state != 1) {
-                std::cout << "[HANDSHAKE] Unsupported next state " << handshake.next_state
-                          << "; only Status (1) is implemented\n";
+                log(std::cout, "[HANDSHAKE] Unsupported next state ", handshake.next_state,
+                    ". Only Status (1) is implemented");
                 return false;
             }
-            std::cout << "[HANDSHAKE] Next state: Status\n";
+            log(std::cout, "[HANDSHAKE] Next state: Status");
             state = ConnectionState::status_waiting_for_request;
             return true;
         }
@@ -173,8 +207,7 @@ bool process_packet(int descriptor, const Packet& packet, ConnectionState& state
             if (packet.id != 0x00 || !packet.payload.empty()) {
                 throw ProtocolError("expected empty status request packet ID 0x00");
             }
-            std::cout << "[PACKET] Received status request\n"
-                      << "[STATUS] Sending server information\n";
+            log(std::cout, "[PACKET] Received status request\n[STATUS] Sending server information");
             const Bytes response = make_status_response_packet();
             log_dump("server -> client", response, options.hexadecimal_dump);
             send_all(descriptor, response);
@@ -182,9 +215,9 @@ bool process_packet(int descriptor, const Packet& packet, ConnectionState& state
             return true;
         }
         case ConnectionState::status_waiting_for_ping: {
-            std::cout << "[PACKET] Received ping request\n";
+            log(std::cout, "[PACKET] Received ping request");
             const std::int64_t timestamp = parse_ping(packet);
-            std::cout << "[PING] Sending pong response\n";
+            log(std::cout, "[PING] Sending pong response");
             const Bytes response = make_pong_packet(timestamp);
             log_dump("server -> client", response, options.hexadecimal_dump);
             send_all(descriptor, response);
@@ -207,22 +240,42 @@ void run_minecraft_connection(int descriptor, const ServerOptions& options) {
             }
         }
 
-        // The decoder keeps partial frames across reads. A zero result means end of stream.
-        const ssize_t received = ::recv(descriptor, buffer.data(), buffer.size(), 0);
+        // The decoder keeps partial frames across reads.
+        const ssize_t received = receive(descriptor, buffer);
         if (received == 0) {
             return;
-        }
-        if (received < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            throw_system_error("recv");
         }
         const auto bytes = std::span<const Byte>(buffer).first(static_cast<std::size_t>(received));
         log_dump("client -> server", bytes, options.hexadecimal_dump);
         decoder.append(bytes);
     }
 }
+
+void handle_client(Socket client, const ServerOptions& options) {
+    log(std::cout, "[NETWORK] Client connected");
+    try {
+        set_client_timeouts(client.get());
+        if (options.echo_mode) {
+            run_echo_connection(client.get(), options);
+        } else {
+            run_minecraft_connection(client.get(), options);
+        }
+    } catch (const std::exception& error) {
+        log(std::cerr, "[ERROR] ", error.what());
+    }
+    log(std::cout, "[NETWORK] Client disconnected");
+}
+
+struct WorkerSlot {
+    std::atomic<bool> finished{true};
+    std::thread thread;
+
+    ~WorkerSlot() {
+        if (thread.joinable()) {
+            thread.join();
+        }
+    }
+};
 
 }  // namespace
 
@@ -231,26 +284,35 @@ Server::Server(ServerOptions options) : options_(std::move(options)) {}
 void Server::run() {
     std::signal(SIGPIPE, SIG_IGN);
     Socket listening_socket = make_listening_socket(options_);
-    std::cout << "[SERVER] Listening on " << options_.bind_address << ':' << options_.port;
-    if (options_.echo_mode) {
-        std::cout << " (echo mode)";
-    }
-    std::cout << '\n';
+    std::cout << "[SERVER] Listening on " << options_.bind_address << ':' << options_.port
+              << (options_.echo_mode ? " (echo mode)" : "") << std::endl;
 
-    // Each client socket closes at the end of its iteration. The listener stays open.
+    std::array<WorkerSlot, kMaxSessions> workers;
     while (true) {
         Socket client = accept_client(listening_socket.get());
-        std::cout << "[NETWORK] Client connected\n";
-        try {
-            if (options_.echo_mode) {
-                run_echo_connection(client.get(), options_);
-            } else {
-                run_minecraft_connection(client.get(), options_);
-            }
-        } catch (const std::exception& error) {
-            std::cerr << "[ERROR] " << error.what() << '\n';
+        const auto slot = std::find_if(workers.begin(), workers.end(),
+                                      [](const WorkerSlot& worker) { return worker.finished.load(); });
+        if (slot == workers.end()) {
+            log(std::cout, "[NETWORK] Session limit reached. Closing new connection");
+            continue;
         }
-        std::cout << "[NETWORK] Client disconnected\n";
+
+        // Join the previous worker before reusing its slot.
+        if (slot->thread.joinable()) {
+            slot->thread.join();
+        }
+        slot->finished.store(false);
+        try {
+            // Transfer the move-only socket into the worker.
+            slot->thread = std::thread([client = std::move(client), &options = options_,
+                                        &finished = slot->finished]() mutable {
+                handle_client(std::move(client), options);
+                finished.store(true);
+            });
+        } catch (const std::system_error& error) {
+            slot->finished.store(true);
+            log(std::cerr, "[ERROR] Could not start a client worker: ", error.what());
+        }
     }
 }
 
